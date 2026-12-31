@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, ValidationError
 from gerrit_reviewer.agent.context import ReviewContext
 from gerrit_reviewer.config import BudgetSettings
 from gerrit_reviewer.diffmodel.hunks import FileDiff
-from gerrit_reviewer.gerrit.client import GerritClient, GerritError
+from gerrit_reviewer.gerrit.client import ContentTooLarge, GerritClient, GerritError
 from gerrit_reviewer.render.format import format_line
 
 READ_FILE_TOOL = "read_file"
@@ -75,11 +75,18 @@ class SnapshotFileSource:
         return [text[n] for n in range(1, count + 1)]
 
 
+class FileTooLarge(Exception):
+    pass
+
+
 class GerritFileSource:
-    def __init__(self, client: GerritClient, change_number: int, patch_set: int) -> None:
+    def __init__(
+        self, client: GerritClient, change_number: int, patch_set: int, max_bytes: int
+    ) -> None:
         self._client = client
         self._change = change_number
         self._patch_set = patch_set
+        self._max_bytes = max_bytes
         self._cache: dict[tuple[str, Side], list[str] | None] = {}
 
     async def read(self, path: str, side: Side) -> list[str] | None:
@@ -87,8 +94,14 @@ class GerritFileSource:
         if key not in self._cache:
             try:
                 text = await self._client.get_file_content(
-                    self._change, self._patch_set, path, parent=1 if side == "old" else None
+                    self._change,
+                    self._patch_set,
+                    path,
+                    parent=1 if side == "old" else None,
+                    max_bytes=self._max_bytes,
                 )
+            except ContentTooLarge as err:
+                raise FileTooLarge(f"larger than {err.limit} bytes") from err
             except GerritError as err:
                 if err.status != 404:
                     raise
@@ -111,10 +124,18 @@ class ChainedFileSource:
 
 
 class ReadFileTool:
-    def __init__(self, ctx: ReviewContext, source: FileSource, budget: BudgetSettings) -> None:
+    def __init__(
+        self,
+        ctx: ReviewContext,
+        source: FileSource,
+        budget: BudgetSettings,
+        *,
+        offline: bool = False,
+    ) -> None:
         self._ctx = ctx
         self._source = source
         self._budget = budget
+        self._offline = offline
 
     async def __call__(self, raw_args: dict[str, Any]) -> str:
         try:
@@ -129,7 +150,15 @@ class ReadFileTool:
             if args.side == "new"
             else "before the change"
         )
-        lines = await self._source.read(args.path, args.side)
+        try:
+            lines = await self._source.read(args.path, args.side)
+        except FileTooLarge as err:
+            return f'"{args.path}" is too large to read ({err}).'
+        if lines is None and self._offline:
+            return (
+                f'"{args.path}" is not available {where} in this offline replay; only files '
+                "of the change whose full content was recorded are."
+            )
         if lines is None:
             return (
                 f'"{args.path}" does not exist {where}. Paths are relative to the repository '

@@ -1,9 +1,10 @@
 import json
 
 import httpx
+import pytest
 import respx
 
-from gerrit_reviewer.gerrit.client import GerritClient
+from gerrit_reviewer.gerrit.client import GerritClient, GerritError
 from gerrit_reviewer.gerrit.models import CommentInput, ReviewInput
 from gerrit_reviewer.publish.mapper import DraftOp, GerritReviewPlan
 from gerrit_reviewer.publish.publisher import publish_plan
@@ -118,6 +119,8 @@ async def test_fix_suggestions_rejected_by_the_server_are_posted_as_text():
     respx.get(f"{BASE}/changes/42").mock(
         side_effect=[
             httpx.Response(200, text=change_json(2, [])),
+            # Checked after the 500: the review did not land.
+            httpx.Response(200, text=change_json(2, [])),
             httpx.Response(
                 200,
                 text=change_json(2, [{"id": "m9", "date": "2026-12-01 10:00:00.0", "tag": TAG}]),
@@ -165,3 +168,52 @@ async def test_fix_suggestions_rejected_by_the_server_are_posted_as_text():
     assert result.status == "published" and "posted as text" in result.detail
     retried = json.loads(review.calls.last.request.content)
     assert retried["comments"]["a.c"][0] == {"line": 3, "message": text["a.c"][0].message}
+
+
+@respx.mock
+async def test_server_error_after_the_review_landed_is_not_posted_twice():
+    respx.get(f"{BASE}/changes/42").mock(
+        side_effect=[
+            httpx.Response(200, text=change_json(2, [])),
+            httpx.Response(
+                200,
+                text=change_json(2, [{"id": "m9", "date": "2026-12-01 10:00:00.0", "tag": TAG}]),
+            ),
+        ]
+    )
+    respx.get(f"{BASE}/changes/42/drafts").mock(return_value=httpx.Response(200, text=")]}'\n{}"))
+    respx.get(f"{BASE}/changes/42/comments").mock(return_value=httpx.Response(200, text=")]}'\n{}"))
+    review = respx.post(f"{BASE}/changes/42/revisions/2/review").mock(
+        return_value=httpx.Response(500, text="boom")
+    )
+    text = {"a.c": [CommentInput(line=3, message="Use x")]}
+    plan_with_fix = GerritReviewPlan(
+        change_number=42,
+        patch_set=2,
+        run_id="r1",
+        kind="review",
+        review=ReviewInput(message="m", tag=TAG),
+        text_comments=text,
+    )
+    async with GerritClient("https://gerrit.example.com", "bot", "pw") as client:
+        result = await publish_plan(client, plan_with_fix)
+    assert result.status == "already_published" and result.message_id == "m9"
+    assert review.call_count == 1
+
+
+@respx.mock
+async def test_proxy_errors_are_not_retried_as_text():
+    respx.get(f"{BASE}/changes/42").mock(return_value=httpx.Response(200, text=change_json(2, [])))
+    respx.get(f"{BASE}/changes/42/drafts").mock(return_value=httpx.Response(200, text=")]}'\n{}"))
+    review = respx.post(f"{BASE}/changes/42/revisions/2/review").mock(
+        return_value=httpx.Response(504, text="Gateway Timeout")
+    )
+    text = {"a.c": [CommentInput(line=3, message="Use x")]}
+    plan = GerritReviewPlan(
+        change_number=42, patch_set=2, run_id="r1", kind="review",
+        review=ReviewInput(message="m", tag=TAG), text_comments=text,
+    )  # fmt: skip
+    async with GerritClient("https://gerrit.example.com", "bot", "pw") as client:
+        with pytest.raises(GerritError):
+            await publish_plan(client, plan)
+    assert review.call_count == 1

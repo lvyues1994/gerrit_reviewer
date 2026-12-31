@@ -28,6 +28,12 @@ ChangeRef = int | str
 RevisionRef = int | str
 
 
+class ContentTooLarge(Exception):
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        super().__init__(f"content exceeds {limit} bytes")
+
+
 class GerritError(Exception):
     def __init__(self, method: str, url: str, status: int, body: str) -> None:
         self.method = method
@@ -196,35 +202,96 @@ class GerritClient:
         return DiffInfo.model_validate(data)
 
     async def get_file_content(
-        self, change: ChangeRef, revision: RevisionRef, path: str, parent: int | None = None
+        self,
+        change: ChangeRef,
+        revision: RevisionRef,
+        path: str,
+        parent: int | None = None,
+        max_bytes: int | None = None,
     ) -> str:
+        """File content; raises ContentTooLarge beyond ``max_bytes`` without buffering it."""
         params = {"parent": parent} if parent is not None else None
-        resp: httpx.Response = await self.request(
-            "GET",
+        return await self._content(
             f"/changes/{_change(change)}/revisions/{revision}/files/{_path(path)}/content",
-            params=params,
-            headers={"Accept": "text/plain"},
-            raw=True,
+            params,
+            max_bytes,
         )
-        if resp.headers.get("X-FYI-Content-Encoding", "base64").lower() == "json":
-            return str(parse_gerrit_json(resp.text))
-        return base64.b64decode(resp.text).decode("utf-8", errors="replace")
 
-    async def get_branch_file(self, project: str, branch: str, path: str) -> str | None:
-        """Content of a file at the tip of a branch; None if it does not exist."""
+    async def get_branch_file(
+        self, project: str, branch: str, path: str, max_bytes: int | None = None
+    ) -> str | None:
+        """Content of a file at the tip of a branch, cut at ``max_bytes``; None if missing."""
         try:
-            resp: httpx.Response = await self.request(
-                "GET",
+            return await self._content(
                 f"/projects/{quote(project, safe='')}/branches/{quote(branch, safe='')}"
                 f"/files/{_path(path)}/content",
-                headers={"Accept": "text/plain"},
-                raw=True,
+                None,
+                max_bytes,
+                truncate=True,
             )
         except GerritError as err:
             if err.status == 404:
                 return None
             raise
-        return base64.b64decode(resp.text).decode("utf-8", errors="replace")
+
+    async def _content(
+        self, path: str, params: Any, max_bytes: int | None, *, truncate: bool = False
+    ) -> str:
+        # base64 takes 4/3 of the size, plus line breaks.
+        limit = None if max_bytes is None else max_bytes * 4 // 3 + 1024
+        headers, raw, cut = await self._get_capped(path, params, limit)
+        text = raw.decode("ascii", errors="replace")
+        if headers.get("X-FYI-Content-Encoding", "base64").lower() == "json":
+            if cut:
+                raise ContentTooLarge(max_bytes or 0)
+            return str(parse_gerrit_json(text))
+        if cut and not truncate:
+            raise ContentTooLarge(max_bytes or 0)
+        encoded = "".join(text.split())
+        data = base64.b64decode(encoded[: len(encoded) // 4 * 4])
+        if max_bytes is not None and len(data) > max_bytes:
+            if not truncate:
+                raise ContentTooLarge(max_bytes)
+            data = data[:max_bytes]
+        return data.decode("utf-8", errors="replace")
+
+    async def _get_capped(
+        self, path: str, params: Any, limit: int | None
+    ) -> tuple[httpx.Headers, bytes, bool]:
+        """GET a text body without reading more than ``limit`` bytes; retried like request().
+
+        Returns the headers, the body and whether it was cut at the limit.
+        """
+        url = ("/a" if self._authenticated else "") + path
+        attempts = self._retries + 1
+        delay = 0.5
+        for attempt in range(attempts):
+            last_try = attempt == attempts - 1
+            try:
+                async with (
+                    self._sem,
+                    self._http.stream(
+                        "GET", url, params=params, headers={"Accept": "text/plain"}
+                    ) as resp,
+                ):
+                    body = bytearray()
+                    cap = limit if resp.status_code < 400 else 4096
+                    async for chunk in resp.aiter_bytes():
+                        body += chunk
+                        if cap is not None and len(body) > cap:
+                            break
+                    cut = cap is not None and len(body) > cap
+                    if resp.status_code < 400:
+                        return resp.headers, bytes(body), cut
+                    if resp.status_code not in _RETRY_STATUS or last_try:
+                        message = bytes(body[:4096]).decode(errors="replace")
+                        raise GerritError("GET", str(resp.request.url), resp.status_code, message)
+            except httpx.TransportError:
+                if last_try:
+                    raise
+            await asyncio.sleep(delay)
+            delay *= 2
+        raise AssertionError("unreachable")
 
     async def list_comments(
         self, change: ChangeRef, enable_context: bool = False, context_padding: int | None = None

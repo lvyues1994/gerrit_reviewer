@@ -50,7 +50,7 @@ from gerrit_reviewer.gerrit.snapshot import (
     fetch_snapshot,
 )
 from gerrit_reviewer.ledger import bot_messages, last_review
-from gerrit_reviewer.planner import Decision, decide
+from gerrit_reviewer.planner import Decision, blocked_reason, decide
 from gerrit_reviewer.publish.mapper import build_notice_plan, build_review_plan
 from gerrit_reviewer.publish.publisher import publish_plan
 from gerrit_reviewer.runtime import (
@@ -72,6 +72,10 @@ RunStatus = Literal[
     "stale",
 ]
 
+TOO_LARGE_CHANGE_MESSAGE = (
+    "This change is too large for an AI review: {reason}. Consider splitting it into smaller "
+    "changes."
+)
 TOO_LARGE_MESSAGE = (
     "This change is too large for an AI review: the diff renders to {chars} characters and the "
     "limit is {limit}. Consider splitting it into smaller changes."
@@ -229,6 +233,18 @@ def build_graph(
                 caps,
                 anchor_patch_set=decision.anchor_patch_set,
                 guideline_files=settings.policy.guideline_files,
+                # UTF-8 takes at most 4 bytes per character.
+                max_guideline_bytes=4 * settings.policy.max_guideline_chars,
+                limits={
+                    "max_files": settings.budget.max_files,
+                    "max_changed_lines": settings.budget.max_changed_lines,
+                    "max_file_bytes": settings.budget.max_file_bytes,
+                    "max_total_bytes": settings.budget.max_total_bytes,
+                    "max_diff_bytes": settings.budget.max_diff_bytes,
+                    "keep_common_lines": max(
+                        settings.budget.keep_common_lines, settings.budget.context_lines + 1
+                    ),
+                },
             )
         return {
             "decision": decision.model_dump(),
@@ -241,6 +257,18 @@ def build_graph(
         snapshot = ChangeSnapshot.model_validate(state.get("snapshot"))
         decision = Decision.model_validate(state.get("decision"))
         assert decision.action != "skip"
+        run_id = state.get("run_id") or ""
+        # Checked first: the anchor patch set of a follow-up is not fetched in this case.
+        if snapshot.current.too_large:
+            plan = build_notice_plan(
+                change_number=snapshot.change.number,
+                patch_set=snapshot.current.patch_set,
+                message=TOO_LARGE_CHANGE_MESSAGE.format(reason=snapshot.current.too_large),
+                policy=settings.policy,
+                caps=snapshot.capabilities,
+                run_id=run_id,
+            )
+            return {"plan": plan.model_dump(mode="json"), "status": "too_large"}
         ctx = build_context(
             snapshot,
             decision.action,
@@ -253,7 +281,6 @@ def build_graph(
             "hunks": ctx.view.hunk_count,
             "user_message": ctx.user_message,
         }
-        run_id = state.get("run_id") or ""
         if ctx.view.chars > settings.budget.max_rendered_chars:
             plan = build_notice_plan(
                 change_number=ctx.change_number,
@@ -279,15 +306,24 @@ def build_graph(
             max_guideline_chars=settings.policy.max_guideline_chars,
         )
         model = deps.chat_model()
+        # A replayed snapshot is untrusted input: it never reaches Gerrit.
+        offline = deps.gerrit is None or bool(_request(state).get("snapshot_input"))
         async with contextlib.AsyncExitStack() as stack:
             source: FileSource = SnapshotFileSource(ctx.current_files)
-            if deps.gerrit is not None:
+            if not offline and deps.gerrit is not None:
                 client = await stack.enter_async_context(deps.gerrit())
                 source = ChainedFileSource(
-                    source, GerritFileSource(client, ctx.change_number, ctx.current_patch_set)
+                    source,
+                    GerritFileSource(
+                        client,
+                        ctx.change_number,
+                        ctx.current_patch_set,
+                        settings.budget.max_file_bytes,
+                    ),
                 )
-            tools = [Tool(read_file_tool_schema(), ReadFileTool(ctx, source, settings.budget))]
-            if settings.mirror.enabled and deps.gerrit is not None:
+            read_file = ReadFileTool(ctx, source, settings.budget, offline=offline)
+            tools = [Tool(read_file_tool_schema(), read_file)]
+            if settings.mirror.enabled and not offline:
                 tools += _repository_tools(settings, snapshot, ctx.current_patch_set)
             result = await run_review_loop(
                 model, ctx, tools, settings.budget, prompt, callbacks=deps.callbacks
@@ -326,6 +362,8 @@ def build_graph(
         from gerrit_reviewer.publish.mapper import GerritReviewPlan
 
         deps = deps_provider(config)
+        if _request(state).get("snapshot_input"):
+            return {"status": "failed", "error": "a replayed snapshot is never published"}
         if deps.gerrit is None:
             return {"status": "failed", "error": "publishing needs Gerrit access"}
         if not publish_allowed(deps.settings):
@@ -358,7 +396,8 @@ def build_graph(
         return END if state.get("status") in ("skipped", "failed") else "review"
 
     def after_review(state: ReviewState) -> str:
-        if state.get("plan") and (state.get("request") or {}).get("publish"):
+        request = _request(state)
+        if state.get("plan") and request.get("publish") and not request.get("snapshot_input"):
             return "publish"
         return END
 
@@ -373,6 +412,10 @@ def build_graph(
     builder.add_conditional_edges("review", after_review, ["publish", END])
     builder.add_edge("publish", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def _request(state: ReviewState) -> ReviewRequest:
+    return state.get("request") or {}
 
 
 def _repository_tools(settings: Settings, snapshot: ChangeSnapshot, patch_set: int) -> list[Tool]:
@@ -404,6 +447,10 @@ def _forced_decision(
     force = request.get("force")
     if force is None:
         return None
+    # Forcing overrides "nothing new to review" and work in progress, not policy or budget.
+    blocked = blocked_reason(change_state, settings.policy, settings.budget)
+    if blocked is not None:
+        return Decision(action="skip", reason=blocked)
     if force == "first_review":
         return Decision(action="first_review", reason="requested", patch_set=current_ps)
     anchor = request.get("anchor_patch_set") or planned.anchor_patch_set

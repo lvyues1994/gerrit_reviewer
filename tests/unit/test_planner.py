@@ -129,3 +129,19 @@ def test_daily_budget():
         budget=BudgetSettings(max_runs_per_change_per_day=3),
     )
     assert d.reason == "daily review budget for this change is exhausted"
+
+
+def test_forcing_a_review_does_not_bypass_policy():
+    from gerrit_reviewer.agent.graph import _forced_decision
+    from gerrit_reviewer.config import Settings
+
+    settings = Settings(policy=PolicySettings(projects=["sandbox/*"]))
+    st = state(patch_sets={1: "REWORK"}, work_in_progress=True)
+    planned = decide(st, settings.policy, BUDGET)
+    forced = _forced_decision({"force": "first_review"}, 1, planned, settings, st)
+    assert forced == planned
+    assert forced.reason == "project proj is not configured for review"
+
+    settings = Settings(policy=PolicySettings(projects=["proj"]))
+    forced = _forced_decision({"force": "first_review"}, 1, planned, settings, st)
+    assert forced is not None and forced.action == "first_review"

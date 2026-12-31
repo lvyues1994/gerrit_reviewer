@@ -70,6 +70,16 @@ bot 账号应加入 Gerrit 的 `Service Users` 组。
 - 仓库搜索工具（`search_code`、`list_files`）需在设置中开启 `[mirror] enabled = true`：每个项目一个本地裸镜像，只浅拉被审 change 的 ref。
 - 审查指南：仓库目标分支上的 `REVIEW_GUIDELINES.md`（路径可在 `policy.guideline_files` 配置）会加入提示词。只读目标分支，避免 change 自己改写 bot 的指令。
 
+## 上线与运维
+
+- 先把 `policy.projects` 设为一个沙箱项目，确认评论和投票符合预期后再扩大范围。
+- Dispatcher 只运行一个实例：同一 change 同时只跑一个审查依赖于此。
+- 能访问 Aegra 的人可以以 bot 身份发起审查并消耗 LLM 额度。`policy.projects`、opt-out 标签、私有 change 和每日预算对 `force` 同样生效；`snapshot_input` 回放不访问 Gerrit，也不发布。
+- 超过 `budget.max_files`、`max_changed_lines` 或 `max_total_bytes` 的 change 只收到一条提示；新旧版本任一超过 `max_file_bytes` 的文件只列出路径。
+- 审查出错或超过 `dispatcher.run_timeout_s`（超时的 run 会被取消）时，按 `retry_backoff_s` 指数退避重试 `max_retries` 次，之后等 change 有新动态。`GET /healthz` 给出排队和运行数、各结果计数、放弃次数，以及轮询的最近成功时间和连续失败次数。
+- 被审代码可能通过提示注入影响模型输出。bot 能做的只有在该 change 上评论、回复、解决讨论串和按 `policy` 投票（默认 `Code-Review` ±1），因此不要让 bot 的赞成票满足提交条件。
+- 非 UTF-8 文件按替换字符解码。目前只在 Gerrit 3.14.3 上验证过。
+
 ## 评估
 
 用标注过的快照离线比较模型和提示词版本。真实模型会消耗 token，代码也会发给该端点。

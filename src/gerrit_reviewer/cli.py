@@ -75,7 +75,23 @@ def fetch(
             anchor = anchor_ps
             if anchor is None and force != "first_review":
                 anchor = decide(state, settings.policy, settings.budget).anchor_patch_set
-            snapshot = await fetch_snapshot(client, state, caps, anchor_patch_set=anchor)
+            b = settings.budget
+            snapshot = await fetch_snapshot(
+                client,
+                state,
+                caps,
+                anchor_patch_set=anchor,
+                guideline_files=settings.policy.guideline_files,
+                max_guideline_bytes=4 * settings.policy.max_guideline_chars,
+                # Whole files, so that read_file works when the snapshot is replayed offline.
+                limits={
+                    "max_files": b.max_files,
+                    "max_changed_lines": b.max_changed_lines,
+                    "max_file_bytes": b.max_file_bytes,
+                    "max_total_bytes": b.max_total_bytes,
+                    "keep_common_lines": None,
+                },
+            )
         target = out or settings.snapshot_dir / f"{snapshot.change.number}.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(snapshot.model_dump_json(by_alias=True, indent=1), encoding="utf-8")

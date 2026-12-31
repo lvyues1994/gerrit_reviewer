@@ -50,6 +50,31 @@ def project_allowed(project: str, patterns: list[str]) -> bool:
     return not patterns or any(fnmatch(project, pattern) for pattern in patterns)
 
 
+def blocked_reason(
+    state: ChangeState,
+    policy: PolicySettings,
+    budget: BudgetSettings,
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    """Why the change must not be reviewed even when a review is requested explicitly."""
+    change = state.change
+    if change.status != "NEW":
+        return f"change is {change.status.lower()}"
+    if change.is_private and not policy.review_private:
+        return "change is private"
+    if not project_allowed(change.project, policy.projects):
+        return f"project {change.project} is not configured for review"
+    if policy.opt_out_hashtag and policy.opt_out_hashtag in change.hashtags:
+        return f"change has the {policy.opt_out_hashtag} hashtag"
+    messages = bot_messages(change, state.bot_account_id, policy.tag)
+    now = now or datetime.now(UTC)
+    recent = [m for m in messages if parse_timestamp(m.date) > now - timedelta(days=1)]
+    if len(recent) >= budget.max_runs_per_change_per_day:
+        return "daily review budget for this change is exhausted"
+    return None
+
+
 def decide(
     state: ChangeState,
     policy: PolicySettings,
@@ -59,22 +84,12 @@ def decide(
 ) -> Decision:
     change = state.change
     bot = state.bot_account_id
-    if change.status != "NEW":
-        return _skip(f"change is {change.status.lower()}")
+    if (blocked := blocked_reason(state, policy, budget, now=now)) is not None:
+        return _skip(blocked)
     if change.work_in_progress and not policy.review_wip:
         return _skip("change is work in progress")
-    if change.is_private and not policy.review_private:
-        return _skip("change is private")
-    if not project_allowed(change.project, policy.projects):
-        return _skip(f"project {change.project} is not configured for review")
-    if policy.opt_out_hashtag and policy.opt_out_hashtag in change.hashtags:
-        return _skip(f"change has the {policy.opt_out_hashtag} hashtag")
 
     messages = bot_messages(change, bot, policy.tag)
-    now = now or datetime.now(UTC)
-    recent = [m for m in messages if parse_timestamp(m.date) > now - timedelta(days=1)]
-    if len(recent) >= budget.max_runs_per_change_per_day:
-        return _skip("daily review budget for this change is exhausted")
 
     current = change.current_patch_set
     latest = messages[-1] if messages else None

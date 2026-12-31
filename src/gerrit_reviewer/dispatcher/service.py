@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import signal
+from collections import Counter, deque
 from datetime import timedelta
 from typing import Any, Protocol
 
@@ -14,6 +15,7 @@ from gerrit_reviewer.dispatcher.aegra_client import AegraRunner, thread_id_for
 from gerrit_reviewer.dispatcher.events import ChangeEvent, is_relevant
 from gerrit_reviewer.dispatcher.scheduler import RetryLater, Scheduler
 from gerrit_reviewer.dispatcher.sources import Poller, StreamEventsSource, make_http_app
+from gerrit_reviewer.gerrit.client import GerritError
 from gerrit_reviewer.gerrit.models import ChangeInfo
 from gerrit_reviewer.gerrit.snapshot import fetch_change_state, host_of
 from gerrit_reviewer.planner import Decision, decide
@@ -28,10 +30,15 @@ class ReviewRunner(Protocol):
         ...
 
 
+class ReviewTimeout(Exception):
+    pass
+
+
 class AegraReviewRunner:
-    def __init__(self, runner: AegraRunner, host: str) -> None:
+    def __init__(self, runner: AegraRunner, host: str, *, run_timeout_s: float = 1800.0) -> None:
         self._runner = runner
         self._host = host
+        self._timeout = run_timeout_s
 
     async def review(self, change: ChangeInfo, decision: Decision, reasons: list[str]) -> str:
         thread_id = thread_id_for(self._host, change.number)
@@ -49,7 +56,15 @@ class AegraReviewRunner:
                 "trigger": trigger,
             },
         )
-        values = await self._runner.wait(thread_id, run_id)
+        try:
+            async with asyncio.timeout(self._timeout):
+                values = await self._runner.wait(thread_id, run_id)
+        except TimeoutError:
+            # A cancelled run may have left drafts; the next run's publisher removes them.
+            await self._runner.cancel(thread_id, run_id)
+            raise ReviewTimeout(
+                f"run {run_id} did not finish within {self._timeout:.0f}s"
+            ) from None
         return str(values.get("status"))
 
 
@@ -61,6 +76,7 @@ class InProcessReviewRunner:
 
         deps = deps_from_settings(settings)
         self._graph = build_graph(lambda _cfg: deps)
+        self._timeout = settings.dispatcher.run_timeout_s
 
     async def review(self, change: ChangeInfo, decision: Decision, reasons: list[str]) -> str:
         request = {
@@ -68,7 +84,11 @@ class InProcessReviewRunner:
             "publish": True,
             "trigger": ", ".join(sorted(set(reasons))),
         }
-        state = await self._graph.ainvoke({"request": request})
+        try:
+            async with asyncio.timeout(self._timeout):
+                state = await self._graph.ainvoke({"request": request})
+        except TimeoutError:
+            raise ReviewTimeout(f"the review did not finish within {self._timeout:.0f}s") from None
         return str(state.get("status"))
 
 
@@ -79,9 +99,16 @@ class Dispatcher:
         self.bot_account_id = settings.gerrit.bot_account_id
         d = settings.dispatcher
         self.scheduler = Scheduler(
-            d.debounce_s, d.max_concurrency, self._handle, max_wait_s=d.max_debounce_s
+            d.debounce_s,
+            d.max_concurrency,
+            self._handle,
+            max_wait_s=d.max_debounce_s,
+            max_retries=d.max_retries,
+            retry_backoff_s=d.retry_backoff_s,
         )
-        self.outcomes: list[tuple[int, str]] = []
+        # Most recent (change, status) pairs and totals per status.
+        self.outcomes: deque[tuple[int, str]] = deque(maxlen=100)
+        self.totals: Counter[str] = Counter()
 
     def gerrit(self) -> Any:
         return make_gerrit_client(self.settings)
@@ -104,13 +131,25 @@ class Dispatcher:
         self.scheduler.notify(event.change_number, event.reason)
 
     def status(self) -> dict[str, Any]:
-        return {"pending": self.scheduler.pending, "running": self.scheduler.running}
+        return {
+            "pending": self.scheduler.pending,
+            "running": self.scheduler.running,
+            "runs": dict(self.totals),
+            "gave_up": self.scheduler.failed,
+        }
 
     async def _handle(self, change_number: int, reasons: list[str]) -> None:
-        async with self.gerrit() as client:
-            state = await fetch_change_state(
-                client, change_number, bot_account_id=self.bot_account_id
-            )
+        try:
+            async with self.gerrit() as client:
+                state = await fetch_change_state(
+                    client, change_number, bot_account_id=self.bot_account_id
+                )
+        except GerritError as err:
+            # Missing or invisible changes stay that way; retrying cannot help.
+            if err.status in (400, 403, 404):
+                log.warning("change %s cannot be loaded: %s", change_number, err)
+                return
+            raise
         decision = decide(state, self.settings.policy, self.settings.budget)
         if not decision.is_review:
             log.debug("change %s: %s", change_number, decision.reason)
@@ -118,6 +157,7 @@ class Dispatcher:
         log.info("change %s: %s (%s)", change_number, decision.action, decision.reason)
         status = await self.runner.review(state.change, decision, reasons)
         self.outcomes.append((change_number, status))
+        self.totals[status] += 1
         log.info("change %s: run finished with status %s", change_number, status)
 
 
@@ -127,7 +167,9 @@ def make_runner(settings: Settings) -> ReviewRunner:
         return InProcessReviewRunner(settings)
     api_key = d.aegra_api_key.get_secret_value() if d.aegra_api_key else None
     return AegraReviewRunner(
-        AegraRunner(d.aegra_url, d.assistant_id, api_key), host_of(settings.gerrit.url)
+        AegraRunner(d.aegra_url, d.assistant_id, api_key),
+        host_of(settings.gerrit.url),
+        run_timeout_s=d.run_timeout_s,
     )
 
 
@@ -140,15 +182,26 @@ async def run_service(settings: Settings, runner: ReviewRunner | None = None) ->
         dispatcher.gerrit, dispatcher.notify, lookback=timedelta(seconds=d.poll_lookback_s)
     )
     tasks = [asyncio.create_task(poller.run(d.poll_interval_s), name="poller")]
+    stream = None
     if d.use_stream_events:
         stream = StreamEventsSource(settings, dispatcher.notify, poller.poll_once)
         tasks.append(asyncio.create_task(stream.run(), name="stream-events"))
+
+    def status() -> dict[str, Any]:
+        result = {**dispatcher.status(), "poll": poller.status()}
+        if stream is not None:
+            result["stream_events_connected"] = stream.connected.is_set()
+        return result
+
     if d.http_enabled:
         import uvicorn
 
-        app = make_http_app(settings, dispatcher.notify, dispatcher.status)
+        app = make_http_app(settings, dispatcher.notify, status)
         server = uvicorn.Server(
-            uvicorn.Config(app, host=d.http_host, port=d.http_port, log_level="warning")
+            # No access log: the webhook secret is part of the URL.
+            uvicorn.Config(
+                app, host=d.http_host, port=d.http_port, log_level="warning", access_log=False
+            )
         )
         tasks.append(asyncio.create_task(server.serve(), name="http"))
 
@@ -158,10 +211,17 @@ async def run_service(settings: Settings, runner: ReviewRunner | None = None) ->
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
     log.info("dispatcher started with %s", ", ".join(t.get_name() for t in tasks))
+    stopping = asyncio.create_task(stop.wait(), name="stop")
     try:
-        await stop.wait()
+        done, _ = await asyncio.wait([stopping, *tasks], return_when=asyncio.FIRST_COMPLETED)
+        # Sources run until cancelled. One that fails stops the service so that a supervisor
+        # restarts it; one that returns (uvicorn after a signal) is a shutdown.
+        for task in done:
+            if task is not stopping and not task.cancelled() and task.exception() is not None:
+                raise RuntimeError(f"{task.get_name()} failed") from task.exception()
     finally:
+        stopping.cancel()
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(stopping, *tasks, return_exceptions=True)
         await dispatcher.scheduler.close()

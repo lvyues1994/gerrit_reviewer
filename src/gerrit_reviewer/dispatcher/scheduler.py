@@ -2,7 +2,8 @@
 
 Each change has at most one task. Events postpone a pending run (so an upload followed by
 replies becomes one review), but never beyond ``max_wait_s`` after the first of them; events
-that arrive during a run mark the change dirty and cause one more run after it.
+that arrive during a run mark the change dirty and cause one more run after it. A failed run is
+retried ``max_retries`` times with exponential backoff; the planner makes retries harmless.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ class _Slot:
     reasons: list[str] = field(default_factory=list)
     running: bool = False
     dirty: bool = False
+    failures: int = 0
     task: asyncio.Task[None] | None = None
 
 
@@ -40,12 +42,17 @@ class Scheduler:
         handler: Handler,
         *,
         max_wait_s: float | None = None,
+        max_retries: int = 3,
+        retry_backoff_s: float = 60.0,
     ) -> None:
         self._debounce = debounce_s
         self._max_wait = max(max_wait_s if max_wait_s is not None else 4 * debounce_s, debounce_s)
         self._handler = handler
         self._capacity = asyncio.Semaphore(max_concurrency)
+        self._max_retries = max_retries
+        self._retry_backoff = retry_backoff_s
         self._slots: dict[int, _Slot] = {}
+        self.failed = 0
 
     @property
     def pending(self) -> int:
@@ -94,24 +101,42 @@ class Scheduler:
             while True:
                 while (delay := slot.due - loop.time()) > 0:
                     await asyncio.sleep(delay)
+                delay = self._debounce
                 async with self._capacity:
                     slot.running = True
                     reasons, slot.reasons = slot.reasons, []
                     try:
                         await self._handler(change, reasons)
+                        slot.failures = 0
                     except RetryLater as busy:
                         log.info("change %s is busy (%s); retrying later", change, busy)
                         slot.dirty = True
                         slot.reasons = reasons + slot.reasons
-                    except Exception:
-                        log.exception("review of change %s failed", change)
+                    except Exception as err:
+                        slot.failures += 1
+                        if slot.failures <= self._max_retries:
+                            delay = max(delay, self._retry_backoff * 2 ** (slot.failures - 1))
+                            log.warning(
+                                "review of change %s failed (%s: %s); retry %d of %d in %.0fs",
+                                change, type(err).__name__, err, slot.failures,
+                                self._max_retries, delay, exc_info=slot.failures == 1,
+                            )  # fmt: skip
+                            slot.dirty = True
+                            slot.reasons = reasons + slot.reasons
+                        else:
+                            self.failed += 1
+                            log.error(
+                                "review of change %s failed %d times; giving up until the "
+                                "change is updated: %s", change, slot.failures, err,
+                            )  # fmt: skip
+                            slot.failures = 0
                     finally:
                         slot.running = False
                 if not slot.dirty:
                     break
                 slot.dirty = False
                 now = loop.time()
-                slot.due, slot.deadline = now + self._debounce, now + self._max_wait
+                slot.due, slot.deadline = now + delay, now + max(self._max_wait, delay)
         finally:
             if self._slots.get(change) is slot:
                 del self._slots[change]

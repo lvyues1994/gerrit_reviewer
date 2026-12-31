@@ -33,6 +33,10 @@ dir = "/var/cache/gerrit-reviewer/mirrors"
 [budget]
 context_lines = 3
 max_rendered_chars = 200000
+max_files = 300                   # larger changes get a notice instead of a review
+max_changed_lines = 20000
+max_file_bytes = 2000000          # larger files are listed without content
+max_total_bytes = 50000000        # old plus new size of all diffed files
 
 [dispatcher]
 debounce_s = 180
@@ -45,3 +49,6 @@ http_port = 8095
 allowed_ips = ["10.0.0.5"]        # the Gerrit server and CI hosts
 aegra_url = "http://127.0.0.1:8000"
 assistant_id = "gerrit_review"
+run_timeout_s = 1800              # longer runs are cancelled and count as failures
+max_retries = 3                   # failed runs are retried after 60 s, 120 s, 240 s
+retry_backoff_s = 60

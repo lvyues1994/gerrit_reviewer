@@ -29,6 +29,10 @@ POLL_OVERLAP = timedelta(seconds=5)
 PAGE_SIZE = 100
 
 
+# Gerrit events are a few kB; comments are capped by Gerrit's commentSizeLimit.
+MAX_REQUEST_BYTES = 1_000_000
+
+
 class Poller:
     """Finds open changes updated since the last poll; the planner decides what they need.
 
@@ -50,6 +54,12 @@ class Poller:
         self.watermark = now() - lookback
         # Last update time reported per change; overlapping polls see changes again.
         self._reported: dict[int, datetime] = {}
+        self.last_success: datetime | None = None
+        self.failures = 0
+
+    def status(self) -> dict[str, Any]:
+        last = self.last_success.isoformat() if self.last_success else None
+        return {"last_success": last, "consecutive_failures": self.failures}
 
     async def poll_once(self) -> int:
         since = (self.watermark - POLL_OVERLAP).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
@@ -75,14 +85,23 @@ class Poller:
         self.watermark = newest
         horizon = newest - self._lookback - POLL_OVERLAP
         self._reported = {n: t for n, t in self._reported.items() if t >= horizon}
+        self.last_success = self._now()
+        if self.failures:
+            log.info("polling Gerrit works again after %d failures", self.failures)
+            self.failures = 0
         return found
 
     async def run(self, interval_s: float) -> None:
         while True:
             try:
                 await self.poll_once()
-            except Exception:
-                log.exception("polling Gerrit failed")
+            except Exception as err:
+                self.failures += 1
+                # One traceback per outage, then a line per attempt.
+                if self.failures == 1:
+                    log.exception("polling Gerrit failed")
+                else:
+                    log.warning("polling Gerrit failed %d times in a row: %s", self.failures, err)
             await asyncio.sleep(interval_s)
 
 
@@ -120,7 +139,14 @@ class StreamEventsSource:
         backoff = 1.0
         while True:
             try:
-                options: dict[str, Any] = {"port": self._port, "username": self._username}
+                # stream-events is silent when nothing happens; keepalives tell a quiet
+                # stream from a dead connection.
+                options: dict[str, Any] = {
+                    "port": self._port,
+                    "username": self._username,
+                    "keepalive_interval": 30,
+                    "keepalive_count_max": 3,
+                }
                 if self._key:
                     options["client_keys"] = [self._key]
                 if self._known_hosts:
@@ -171,6 +197,14 @@ def make_http_app(settings: Settings, notify: Notify, status: Callable[[], dict[
     secret = d.http_secret.get_secret_value()
     allowed = set(d.allowed_ips)
 
+    async def read_json(request: Request) -> Any:
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_REQUEST_BYTES:
+                raise ValueError("request body too large")
+        return json.loads(body)
+
     def authorized(request: Request) -> bool:
         given = str(request.path_params.get("secret", ""))
         if not hmac.compare_digest(given.encode(), secret.encode()):
@@ -181,8 +215,8 @@ def make_http_app(settings: Settings, notify: Notify, status: Callable[[], dict[
         if not authorized(request):
             return PlainTextResponse("forbidden", status_code=403)
         try:
-            payload = await request.json()
-        except json.JSONDecodeError:
+            payload = await read_json(request)
+        except ValueError:
             return PlainTextResponse("body must be a JSON Gerrit event", status_code=400)
         event = parse_gerrit_event(payload, "webhook") if isinstance(payload, dict) else None
         if event is not None:
@@ -193,9 +227,9 @@ def make_http_app(settings: Settings, notify: Notify, status: Callable[[], dict[
         if not authorized(request):
             return PlainTextResponse("forbidden", status_code=403)
         try:
-            payload = await request.json()
+            payload = await read_json(request)
             number = int(payload["change"])
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError):
             return PlainTextResponse('body must be {"change": <number>}', status_code=400)
         notify(ChangeEvent(TRIGGER, number, payload.get("project"), None, "ci"))
         return JSONResponse({"accepted": True, "change": number})

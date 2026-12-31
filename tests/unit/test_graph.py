@@ -81,6 +81,17 @@ async def test_oversized_change_posts_a_notice_without_calling_the_model():
     assert model.received == []
 
 
+async def test_follow_up_of_a_change_that_grew_too_large_posts_a_notice():
+    model = ScriptedChatModel(responses=[])
+    current = SNAP.current.model_copy(update={"diffs": {}, "too_large": "the change is huge"})
+    snap = SNAP.model_copy(update={"current": current, "anchor": None})
+    request = {**replay_input(snap)["request"], "force": "follow_up"}
+    state = await offline_graph(model).ainvoke({"request": request})
+    assert state["status"] == "too_large"
+    assert "the change is huge" in state["plan"]["review"]["message"]
+    assert model.received == []
+
+
 async def test_per_run_state_is_reset_on_a_persistent_thread():
     from langgraph.checkpoint.memory import InMemorySaver
 
@@ -118,3 +129,26 @@ async def test_repository_guidelines_reach_the_system_prompt():
     await offline_graph(model).ainvoke(replay_input(snap))
     system = model.received[0][0].content
     assert "<guidelines>\nEvery new function needs a unit test.\n</guidelines>" in system
+
+
+async def test_replayed_snapshot_is_never_published_or_sent_to_gerrit():
+    from gerrit_reviewer.config import GerritSettings
+
+    def no_gerrit():
+        raise AssertionError("a replay must not reach Gerrit")
+
+    model = ScriptedChatModel(
+        responses=[
+            tool_call("read_file", {"path": "src/a.c", "start_line": 1, "end_line": 2}, "r"),
+            tool_call("submit_review", submit(20), "s"),
+        ]
+    )
+    deps = Deps(
+        settings=Settings(gerrit=GerritSettings(url="https://g.test")),
+        gerrit=no_gerrit,
+        chat_model=lambda: model,
+    )
+    request = {**replay_input()["request"], "publish": True}
+    state = await build_graph(lambda _cfg: deps).ainvoke({"request": request})
+    assert state["status"] == "reviewed"
+    assert state["publish_result"] is None

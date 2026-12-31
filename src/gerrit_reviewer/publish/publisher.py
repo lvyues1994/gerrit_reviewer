@@ -59,10 +59,19 @@ async def publish_plan(client: GerritClient, plan: GerritReviewPlan) -> PublishR
     try:
         await client.set_review(change_ref, plan.patch_set, plan.review)
     except GerritError as err:
-        # Servers without the fix-suggestion experiment answer 500; the review is atomic, so
-        # nothing was stored and it can be posted again with the suggestions as text.
-        if err.status < 500 or plan.text_comments is None:
+        # Servers without the fix-suggestion experiment answer 500. A proxy's 502-504 can come
+        # back while Gerrit is still applying the review, so only a 500 is retried as text, and
+        # only if the review did not land anyway.
+        if err.status != 500 or plan.text_comments is None:
             raise
+        landed = _message_with_tag(await client.get_change(change_ref, ["MESSAGES"]), tag)
+        if landed is not None:
+            return PublishResult(
+                status="already_published",
+                patch_set=plan.patch_set,
+                message_id=landed,
+                comment_ids=await _comment_ids(client, change_ref, landed),
+            )
         review = plan.review.model_copy(update={"comments": plan.text_comments})
         await client.set_review(change_ref, plan.patch_set, review)
         detail = "the server rejected fix suggestions; they were posted as text"

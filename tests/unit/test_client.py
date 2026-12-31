@@ -123,3 +123,28 @@ async def test_draft_creation_serializes_without_nulls():
 
 async def _no_sleep(_seconds: float) -> None:
     return None
+
+
+@respx.mock
+async def test_file_content_size_is_capped():
+    from gerrit_reviewer.gerrit.client import ContentTooLarge
+
+    payload = base64.b64encode(b"x" * 5000).decode()
+    respx.get(f"{BASE}/a/changes/42/revisions/3/files/big.txt/content").mock(
+        return_value=httpx.Response(200, text=payload, headers={"X-FYI-Content-Encoding": "base64"})
+    )
+    async with GerritClient(BASE, "bot", "secret") as client:
+        with pytest.raises(ContentTooLarge):
+            await client.get_file_content(42, 3, "big.txt", max_bytes=1000)
+        assert len(await client.get_file_content(42, 3, "big.txt", max_bytes=10_000)) == 5000
+
+
+@respx.mock
+async def test_branch_files_are_cut_at_the_limit():
+    text = "规则一\n" * 1000
+    respx.get(f"{BASE}/a/projects/p/branches/main/files/G.md/content").mock(
+        return_value=httpx.Response(200, text=base64.b64encode(text.encode()).decode())
+    )
+    async with GerritClient(BASE, "bot", "secret") as client:
+        cut = await client.get_branch_file("p", "main", "G.md", max_bytes=100)
+    assert cut is not None and text.startswith(cut.rstrip("\ufffd")) and len(cut.encode()) <= 103

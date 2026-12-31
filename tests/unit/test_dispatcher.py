@@ -135,6 +135,8 @@ def test_http_receiver_accepts_webhooks_and_ci_triggers():
         "change": 12,
     }
     assert client.post("/hooks/s3cret/trigger", json={"nope": 1}).status_code == 400
+    huge = {"change": 5, "pad": "x" * 2_000_000}
+    assert client.post("/hooks/s3cret/trigger", json=huge).status_code == 400
     assert client.get("/healthz").json() == {"status": "ok", "pending": 0, "running": 0}
     assert [(e.kind, e.change_number, e.source) for e in received] == [
         ("patchset-created", 77, "webhook"),
@@ -241,3 +243,59 @@ async def test_poller_reports_a_change_again_only_after_it_changed():
     )
     assert [await poller.poll_once() for _ in range(3)] == [1, 0, 1]
     assert len(seen) == 2
+
+
+async def test_handler_failures_are_retried_a_bounded_number_of_times():
+    calls = []
+
+    async def handler(change, reasons):
+        calls.append(list(reasons))
+        raise RuntimeError("gerrit down")
+
+    scheduler = Scheduler(
+        debounce_s=0.01, max_concurrency=1, handler=handler, max_retries=2, retry_backoff_s=0.01
+    )
+    scheduler.notify(4, "x")
+    await asyncio.sleep(0.3)
+    assert calls == [["x"], ["x"], ["x"]]
+    assert scheduler.pending == scheduler.running == 0
+
+
+async def test_slow_aegra_runs_are_cancelled_and_count_as_failures():
+    from gerrit_reviewer.dispatcher.service import AegraReviewRunner, ReviewTimeout
+    from gerrit_reviewer.planner import Decision
+    from tests.factories import change
+
+    cancelled = []
+
+    class SlowRunner:
+        async def is_busy(self, thread_id):
+            return False
+
+        async def start(self, **kwargs):
+            return "thread", "run"
+
+        async def wait(self, thread_id, run_id):
+            await asyncio.sleep(10)
+
+        async def cancel(self, thread_id, run_id):
+            cancelled.append(run_id)
+
+    runner = AegraReviewRunner(SlowRunner(), "gerrit.test", run_timeout_s=0.05)
+    decision = Decision(action="first_review", reason="r", patch_set=1)
+    with pytest.raises(ReviewTimeout):
+        await runner.review(change(), decision, ["x"])
+    assert cancelled == ["run"]
+
+
+async def test_failed_aegra_runs_raise():
+    from gerrit_reviewer.dispatcher.aegra_client import AegraRunFailed, AegraRunner
+
+    class Runs:
+        async def join(self, thread_id, run_id):
+            return {"__error__": {"error": "APIConnectionError", "message": "LLM unreachable"}}
+
+    runner = AegraRunner.__new__(AegraRunner)
+    runner._client = type("Client", (), {"runs": Runs()})()
+    with pytest.raises(AegraRunFailed, match="LLM unreachable"):
+        await runner.wait("thread", "run")

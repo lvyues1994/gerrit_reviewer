@@ -15,6 +15,10 @@ def thread_id_for(host: str, change_number: int) -> str:
     return str(uuid.uuid5(THREAD_NAMESPACE, f"{host}/{change_number}"))
 
 
+class AegraRunFailed(Exception):
+    pass
+
+
 class AegraRunner:
     """Thin wrapper over the LangGraph SDK as served by Aegra."""
 
@@ -59,8 +63,21 @@ class AegraRunner:
         return thread_id, run["run_id"]
 
     async def wait(self, thread_id: str, run_id: str) -> dict[str, Any]:
-        """Block until the run ends; returns the thread's final state values."""
-        return dict(await self._client.runs.join(thread_id, run_id))
+        """Block until the run ends; returns the thread's final state values.
+
+        Raises AegraRunFailed if the run failed or the server stopped waiting for it.
+        """
+        values = dict(await self._client.runs.join(thread_id, run_id))
+        if "__error__" in values:
+            error = values["__error__"]
+            detail = (
+                error.get("message") or error.get("error") if isinstance(error, dict) else error
+            )
+            raise AegraRunFailed(f"run {run_id} failed: {detail}")
+        return values
+
+    async def cancel(self, thread_id: str, run_id: str) -> None:
+        await self._client.runs.cancel(thread_id, run_id)
 
     async def state(self, thread_id: str) -> dict[str, Any]:
         values = (await self._client.threads.get_state(thread_id))["values"]

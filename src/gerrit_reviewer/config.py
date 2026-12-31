@@ -76,6 +76,18 @@ class PolicySettings(BaseModel):
 class BudgetSettings(BaseModel):
     context_lines: int = 3
     max_rendered_chars: int = 200_000
+    # Checked from the file list before any diff is fetched.
+    max_files: int = 300
+    max_changed_lines: int = 20_000
+    # Larger files (old or new version) are listed without content; also caps read_file.
+    max_file_bytes: int = 2_000_000
+    # Old plus new size of the files whose diffs are fetched for one patch set.
+    max_total_bytes: int = 50_000_000
+    # Stored diffs of a patch set beyond this size lose the middle of long unchanged regions,
+    # largest files first, keeping keep_common_lines on each side. read_file then reads those
+    # files from Gerrit, and follow-up reviews map old comment lines less exactly.
+    max_diff_bytes: int = 4_000_000
+    keep_common_lines: int = 50
     max_model_turns: int = 30
     max_tool_calls: int = 20
     max_read_lines: int = 400
@@ -103,6 +115,12 @@ class DispatcherSettings(BaseModel):
     assistant_id: str = "gerrit_review"
     # Run reviews in this process instead of on Aegra.
     in_process: bool = False
+    # A review still running after this long is cancelled and counts as a failure.
+    run_timeout_s: float = 1800.0
+    # Failed reviews (errors, timeouts) are retried this many times, after
+    # retry_backoff_s, then twice that, and so on.
+    max_retries: int = 3
+    retry_backoff_s: float = 60.0
 
 
 class MirrorSettings(BaseModel):

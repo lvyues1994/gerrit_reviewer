@@ -1,9 +1,12 @@
+import asyncio
+import os
+import random
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from gerrit_reviewer.agent.repository import GitMirror, RepositoryTools
+from gerrit_reviewer.agent.repository import GitMirror, MirrorError, RepositoryTools
 
 REF = "refs/changes/42/42/2"
 
@@ -76,3 +79,52 @@ async def test_failures_come_back_as_messages(tmp_path):
     mirror = GitMirror(tmp_path / "mirrors", lambda project: str(tmp_path / "missing"))
     tools = RepositoryTools(mirror, "p", REF, 1)
     assert (await tools.search_code({"pattern": "x"})).startswith("search_code failed:")
+
+
+async def test_search_output_is_capped_in_bytes(tmp_path, origin):
+    mirror = GitMirror(tmp_path / "mirrors", lambda project: str(origin), max_output_bytes=100)
+    tools = RepositoryTools(mirror, "platform/demo", REF, 2)
+    out = await tools.search_code({"pattern": "int"})
+    assert out.splitlines()[0].startswith('At least 1 matches for "int" at patch set 2')
+    assert "output limit" in out.splitlines()[0]
+
+
+async def test_concurrent_fetches_share_the_mirror_and_old_refs_are_forgotten(tmp_path, origin):
+    refs = [REF, "refs/changes/43/43/1", "refs/changes/44/44/1"]
+    for ref in refs[1:]:
+        git(origin, "update-ref", ref, "HEAD")
+    root = tmp_path / "mirrors"
+    shas = await asyncio.gather(
+        *(GitMirror(root, lambda p: str(origin), kept_refs=2).revision("demo", r) for r in refs)
+    )
+    assert len(set(shas)) == 1
+    kept = subprocess.run(
+        ["git", f"--git-dir={root / 'demo.git'}", "for-each-ref", "--format=%(refname)"],
+        check=True, capture_output=True, text=True,
+    ).stdout.split()  # fmt: skip
+    assert len(kept) == 2 and all(r.startswith("refs/review/") for r in kept)
+
+
+async def test_git_and_its_helpers_are_stopped_on_timeout(tmp_path):
+    mirror = GitMirror(tmp_path, lambda p: "", timeout_s=0.5)
+    # Unique, so that no other process's command line contains it.
+    marker = f"30.{os.getpid()}{random.randint(10**5, 10**6)}"
+    # Helpers that outlive git keep its pipes open; the call must not wait for them.
+    with pytest.raises(MirrorError, match="timed out"):
+        async with asyncio.timeout(5):
+            await mirror.git("-c", f"alias.slow=!sleep {marker}", "slow")
+
+    def sleeping() -> bool:
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                if marker.encode() in cmdline.read_bytes():
+                    return True
+            except OSError:
+                pass
+        return False
+
+    for _ in range(50):
+        if not sleeping():
+            break
+        await asyncio.sleep(0.02)
+    assert not sleeping()
