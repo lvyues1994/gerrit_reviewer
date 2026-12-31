@@ -20,6 +20,7 @@ from gerrit_reviewer.gerrit.models import ChangeInfo
 from gerrit_reviewer.gerrit.snapshot import fetch_change_state, host_of
 from gerrit_reviewer.planner import Decision, decide
 from gerrit_reviewer.runtime import make_gerrit_client, resolve_bot_account_id
+from gerrit_reviewer.tracing import record_outcome, review_run, trace_id_of_run
 
 log = logging.getLogger(__name__)
 
@@ -35,10 +36,19 @@ class ReviewTimeout(Exception):
 
 
 class AegraReviewRunner:
-    def __init__(self, runner: AegraRunner, host: str, *, run_timeout_s: float = 1800.0) -> None:
+    def __init__(
+        self,
+        runner: AegraRunner,
+        host: str,
+        *,
+        run_timeout_s: float = 1800.0,
+        settings: Settings | None = None,
+    ) -> None:
         self._runner = runner
         self._host = host
         self._timeout = run_timeout_s
+        # Gives the outcome scores of runs; Aegra traces the runs themselves.
+        self._settings = settings
 
     async def review(self, change: ChangeInfo, decision: Decision, reasons: list[str]) -> str:
         thread_id = thread_id_for(self._host, change.number)
@@ -65,6 +75,8 @@ class AegraReviewRunner:
             raise ReviewTimeout(
                 f"run {run_id} did not finish within {self._timeout:.0f}s"
             ) from None
+        if self._settings is not None:
+            record_outcome(self._settings, trace_id_of_run(run_id), values)
         return str(values.get("status"))
 
 
@@ -76,19 +88,27 @@ class InProcessReviewRunner:
 
         deps = deps_from_settings(settings)
         self._graph = build_graph(lambda _cfg: deps)
+        self._settings = settings
         self._timeout = settings.dispatcher.run_timeout_s
 
     async def review(self, change: ChangeInfo, decision: Decision, reasons: list[str]) -> str:
-        request = {
-            "change": change.number,
-            "publish": True,
-            "trigger": ", ".join(sorted(set(reasons))),
-        }
+        trigger = ", ".join(sorted(set(reasons)))
+        request = {"change": change.number, "publish": True, "trigger": trigger}
+        run = review_run(
+            self._settings,
+            host=host_of(self._settings.gerrit.url),
+            change=change.number,
+            project=change.project,
+            patch_set=decision.patch_set,
+            review_kind=decision.action,
+            trigger=trigger,
+        )
         try:
             async with asyncio.timeout(self._timeout):
-                state = await self._graph.ainvoke({"request": request})
+                state = await self._graph.ainvoke({"request": request}, run.config)
         except TimeoutError:
             raise ReviewTimeout(f"the review did not finish within {self._timeout:.0f}s") from None
+        record_outcome(self._settings, run.run_id, state)
         return str(state.get("status"))
 
 
@@ -170,6 +190,7 @@ def make_runner(settings: Settings) -> ReviewRunner:
         AegraRunner(d.aegra_url, d.assistant_id, api_key),
         host_of(settings.gerrit.url),
         run_timeout_s=d.run_timeout_s,
+        settings=settings,
     )
 
 

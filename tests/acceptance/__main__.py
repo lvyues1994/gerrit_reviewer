@@ -44,6 +44,7 @@ PIDS = ROOT / "pids.json"
 SUPERVISOR_PID = ROOT / "supervisor.pid"
 READY = ROOT / "ready"
 LLM_ENV = ROOT / "llm.env"
+LANGFUSE_ENV = ROOT / "langfuse.env"
 SITE = ROOT / "gerrit" / "site"
 GERRIT_HOME = ROOT / "gerrit" / "home"
 PG_DATA = ROOT / "aegra" / "pg"
@@ -72,6 +73,14 @@ LLM_TEMPLATE = """\
 GERRIT_REVIEWER_LLM__BASE_URL=
 GERRIT_REVIEWER_LLM__MODEL=
 GERRIT_REVIEWER_LLM__API_KEY=
+"""
+
+LANGFUSE_TEMPLATE = """\
+# Langfuse（可选）。三项都填好后 stop 再 start：Aegra 把每次审查的 trace 发过去，
+# dispatcher 给它附上结果评分；.cache/acceptance/gerrit-reviewer 的 review、replay、eval 也会上报。
+LANGFUSE_BASE_URL=
+LANGFUSE_PUBLIC_KEY=
+LANGFUSE_SECRET_KEY=
 """
 
 DEMO_FILES = {
@@ -141,7 +150,9 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 def port_free(port: int) -> bool:
+    # Like the servers, ignore connections of an earlier run still in TIME_WAIT.
     with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError:
@@ -395,16 +406,33 @@ def clone_workspace(state: dict[str, Any]) -> None:
 # --- Reviewer configuration -----------------------------------------------------------------
 
 
-def read_llm_env() -> dict[str, str]:
-    if not LLM_ENV.exists():
-        write_private(LLM_ENV, LLM_TEMPLATE)
+def read_env_file(path: Path, template: str) -> dict[str, str]:
+    """The non-empty KEY=value lines of a user-edited file, created from a template."""
+    if not path.exists():
+        write_private(path, template)
     values: dict[str, str] = {}
-    for line in LLM_ENV.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
             if value.strip().strip("'\""):
                 values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def read_langfuse_env() -> dict[str, str]:
+    values = read_env_file(LANGFUSE_ENV, LANGFUSE_TEMPLATE)
+    keys = ("LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")
+    missing = [key for key in keys if not values.get(key)]
+    if len(missing) == len(keys):
+        return {}
+    if missing:
+        raise RuntimeError(f"{LANGFUSE_ENV}: set {' and '.join(missing)}, or clear all three")
+    return {key: values[key] for key in keys}
+
+
+def read_llm_env() -> dict[str, str]:
+    values = read_env_file(LLM_ENV, LLM_TEMPLATE)
     if not values.get("GERRIT_REVIEWER_LLM__BASE_URL"):
         return {}
     missing = [
@@ -417,7 +445,9 @@ def read_llm_env() -> dict[str, str]:
     return values
 
 
-def write_reviewer_files(state: dict[str, Any], llm: dict[str, str]) -> dict[str, str]:
+def write_reviewer_files(
+    state: dict[str, Any], llm: dict[str, str], langfuse: dict[str, str]
+) -> dict[str, str]:
     """reviewer.toml, reviewer.env and the gerrit-reviewer wrapper; returns the secrets env."""
     ports = state["ports"]
     llm_section = ""
@@ -462,6 +492,8 @@ def write_reviewer_files(state: dict[str, Any], llm: dict[str, str]) -> dict[str
         "GERRIT_REVIEWER_LLM__API_KEY": "demo",
         **llm,
     }
+    if langfuse:
+        env.update(langfuse, GERRIT_REVIEWER_TRACING__LANGFUSE="true")
     lines = [f"{key}={shlex.quote(value)}" for key, value in env.items()]
     write_private(ROOT / "reviewer.env", "\n".join(lines) + "\n")
     cli = Path(sys.executable).with_name("gerrit-reviewer")
@@ -475,7 +507,7 @@ def write_reviewer_files(state: dict[str, Any], llm: dict[str, str]) -> dict[str
     return env
 
 
-def write_guide(state: dict[str, Any], llm: dict[str, str]) -> None:
+def write_guide(state: dict[str, Any], llm: dict[str, str], langfuse: dict[str, str]) -> None:
     ports = state["ports"]
     url = gerrit_url(state)
     model = (
@@ -485,6 +517,7 @@ def write_guide(state: dict[str, Any], llm: dict[str, str]) -> None:
     )
     workspace = WORKSPACE.relative_to(REPO_ROOT)
     tool = (ROOT / "gerrit-reviewer").relative_to(REPO_ROOT)
+    tracing = langfuse["LANGFUSE_BASE_URL"] if langfuse else "未开启"
     guide = f"""# 验收环境
 
 下面的命令都在仓库根目录 `{REPO_ROOT}` 下执行。
@@ -496,6 +529,7 @@ def write_guide(state: dict[str, Any], llm: dict[str, str]) -> None:
 | 示例项目 | `{PROJECT}`，本地克隆 `{workspace}`，已配好 `{DEV}` 的凭据和 Change-Id 钩子 |
 | bot | `{BOT}`（Service Users 组），只审查 `{PROJECT}` 项目 |
 | 审查模型 | {model} |
+| Langfuse | {tracing} |
 
 ## 提交变更
 
@@ -518,6 +552,7 @@ git push origin HEAD:refs/for/main
 6. 不审查：带 hashtag `no-ai-review`、WIP 或私有的变更 bot 不处理。
 7. 运行状态：`curl http://127.0.0.1:{ports["dispatcher"]}/healthz`；Aegra 接口文档 http://127.0.0.1:{ports["aegra"]}/docs，每个变更一个 thread。
 8. 命令行：`{tool} fetch <变更号>` 导出快照，`{tool} review <变更号>` 试审但不发布。
+9. Langfuse（开启后）：Sessions 里每个变更一个 session；trace id 就是 Gerrit 消息 tag `ai-review~review~<run id>` 里的 run id；trace 的 metadata 有 change、project、patch_set、review_kind、trigger；评分有 review_status、review_vote、submit_attempts、tool_calls、new_comments、thread_actions。`{tool} eval <用例目录>` 会成为一次 experiment。
 
 ## 演示模型的规则
 
@@ -536,6 +571,10 @@ git push origin HEAD:refs/for/main
 ```
 
 被审代码会发到该端点，每次审查消耗 token。
+
+## 开启 Langfuse
+
+在 `{LANGFUSE_ENV.relative_to(REPO_ROOT)}` 里填好 `LANGFUSE_BASE_URL` 和一对 API key，然后 stop 再 start。trace 里有被审代码。
 
 ## 管理
 
@@ -583,7 +622,8 @@ def start_aegra(state: dict[str, Any], uri: str, env: dict[str, str]) -> subproc
             "DATABASE_URL": uri,
             "AEGRA_CONFIG": str(REPO_ROOT / "aegra.json"),
             "AUTH_TYPE": "noop",
-            "OTEL_TARGETS": "",
+            # LANGFUSE when langfuse.env is filled in.
+            "OTEL_TARGETS": env.get("OTEL_TARGETS", ""),
         },
         REPO_ROOT,
     )
@@ -684,15 +724,17 @@ def run() -> int:
             state["bootstrapped"] = True
             save_state(state)
         llm = read_llm_env()
+        langfuse = read_langfuse_env()
         if not llm:
             from tests.acceptance.demo_model import start_demo_model
 
             demo, _ = start_demo_model(state["ports"]["demo_model"])
-        env = write_reviewer_files(state, llm)
-        write_guide(state, llm)
+        env = write_reviewer_files(state, llm, langfuse)
+        write_guide(state, llm, langfuse)
         log("starting PostgreSQL and Aegra")
         uri = start_postgres(state)
-        procs["aegra"] = start_aegra(state, uri, env)
+        aegra_env = {**env, "OTEL_TARGETS": "LANGFUSE"} if langfuse else env
+        procs["aegra"] = start_aegra(state, uri, aegra_env)
         record()
         log("starting the dispatcher")
         procs["dispatcher"] = start_dispatcher(state, env)
@@ -702,7 +744,7 @@ def run() -> int:
         log(f"ready: {gerrit_url(state)} (see {ROOT / 'ACCEPTANCE.md'})")
 
         starters = {
-            "aegra": lambda: start_aegra(state, uri, env),
+            "aegra": lambda: start_aegra(state, uri, aegra_env),
             "dispatcher": lambda: start_dispatcher(state, env),
         }
         restarts: dict[str, list[float]] = {name: [] for name in starters}
@@ -828,9 +870,11 @@ def status() -> int:
             print(f"{name}: down")
     try:
         mode = "demo model" if not read_llm_env() else "llm.env"
+        langfuse = read_langfuse_env().get("LANGFUSE_BASE_URL", "off")
     except RuntimeError as err:
-        mode = str(err)
+        mode = langfuse = str(err)
     print(f"model: {mode}")
+    print(f"langfuse: {langfuse}")
     print(f"Gerrit: {gerrit_url(state)}   ssh -p {ports['gerrit_ssh']} 127.0.0.1")
     print(f"guide: {ROOT / 'ACCEPTANCE.md'}")
     return 0

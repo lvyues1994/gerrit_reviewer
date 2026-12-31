@@ -70,6 +70,16 @@ bot 账号应加入 Gerrit 的 `Service Users` 组。
 - 仓库搜索工具（`search_code`、`list_files`）需在设置中开启 `[mirror] enabled = true`：每个项目一个本地裸镜像，只浅拉被审 change 的 ref。
 - 审查指南：仓库目标分支上的 `REVIEW_GUIDELINES.md`（路径可在 `policy.guideline_files` 配置）会加入提示词。只读目标分支，避免 change 自己改写 bot 的指令。
 
+## Langfuse
+
+- Aegra 上的审查由 Aegra 自己导出 trace：在 Aegra 的环境里设 `OTEL_TARGETS=LANGFUSE`、`LANGFUSE_BASE_URL`、`LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY`。
+- `aegra.json` 让 Aegra 用 `aegra_app.py` 里关掉了请求级 trace 的 FastAPI 应用；否则每次 API 调用（健康检查、建 thread 和 run、join）都会在 Langfuse 里多出一条 trace。
+- 在设置里打开 `[tracing] langfuse = true`（凭据用同样三个环境变量）后，命令行的 `review`、`replay`、`eval` 和 `dispatcher.in_process` 的审查也会上报；dispatcher 还会给 Aegra 上的每次审查附上结果评分。
+- 每次审查一个 trace，trace id 就是 Gerrit 消息 tag `ai-review~review~<run id>` 里的 run id；同一变更的审查在同一个 session（变更的 Aegra thread id）；trace metadata 有 change、project、patch_set、review_kind、trigger。模型调用和工具调用都在 trace 里。
+- 结果评分：`review_status`、`review_vote`、`submit_attempts`、`tool_calls`、`new_comments`、`thread_actions`。它们靠 trace id 等于 run id 挂到 Aegra 的 trace 上，所以不要关掉 Aegra 的 `OTEL_TRACE_ID_FROM_RUN_ID`（默认开启），也不要配按比例采样，否则 Aegra 会改用随机 trace id。
+- 打开 tracing 时，`eval` 是一次 Langfuse experiment：每个用例一个 trace，用例指标（`valid`、`first_try`、`finding_recall`、`thread_accuracy`、`vote_match` 等）是它的评分，汇总指标是这次 run 的评分。上传的只有用例名和期望结果，快照留在本地。
+- trace 里有被审代码，Langfuse 需要控制访问权限。
+
 ## 上线与运维
 
 - 先把 `policy.projects` 设为一个沙箱项目，确认评论和投票符合预期后再扩大范围。

@@ -9,7 +9,7 @@ from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables import RunnableLambda
 from pydantic import ValidationError
 
 from gerrit_reviewer.agent.context import ReviewContext
@@ -41,6 +41,14 @@ class Tool:
     def name(self) -> str:
         return str(self.schema["function"]["name"])
 
+    async def run(self, args: dict[str, Any]) -> str:
+        """Answer a call as a child run of the review, so that traces show it."""
+
+        async def call(arguments: dict[str, Any]) -> str:
+            return await self.handler(arguments)
+
+        return await RunnableLambda(call, name=self.name).ainvoke(args)
+
 
 @dataclass
 class LoopResult:
@@ -59,19 +67,17 @@ async def run_review_loop(
     tools: list[Tool],
     budget: BudgetSettings,
     system_prompt: str,
-    *,
-    callbacks: list[Any] | None = None,
 ) -> LoopResult:
+    """Model calls and tool runs inherit the caller's run, so a review is one trace."""
     by_name = {tool.name: tool for tool in tools}
     bound = model.bind_tools([submit_tool_schema(ctx.follow_up), *(t.schema for t in tools)])
     model_cls = submission_model(ctx.follow_up)
     messages: list[BaseMessage] = [SystemMessage(system_prompt), HumanMessage(ctx.user_message)]
     result = LoopResult(submission=None)
-    config: RunnableConfig | None = RunnableConfig(callbacks=callbacks) if callbacks else None
 
     while result.turns < budget.max_model_turns:
         result.turns += 1
-        reply = await bound.ainvoke(messages, config=config)
+        reply = await bound.ainvoke(messages)
         assert isinstance(reply, AIMessage)
         messages.append(reply)
         if not reply.tool_calls:
@@ -96,7 +102,7 @@ async def run_review_loop(
                     )
                 else:
                     result.tool_calls += 1
-                    outcome = await by_name[name].handler(args if isinstance(args, dict) else {})
+                    outcome = await by_name[name].run(args if isinstance(args, dict) else {})
                 result.events.append({"type": name, "args": args, "result_chars": len(outcome)})
             else:
                 names = ", ".join([*by_name, "submit_review"])

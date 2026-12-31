@@ -38,6 +38,11 @@ max_changed_lines = 20000
 max_file_bytes = 2000000          # larger files are listed without content
 max_total_bytes = 50000000        # old plus new size of all diffed files
 
+[tracing]
+# Langfuse: traces of in-process reviews and outcome scores of Aegra runs.
+# Needs LANGFUSE_BASE_URL, LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY in the environment.
+# langfuse = true
+
 [dispatcher]
 debounce_s = 180
 max_concurrency = 4

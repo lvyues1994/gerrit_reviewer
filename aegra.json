@@ -1,10 +1,15 @@
 {
-  "dependencies": ["./src"],
+  "dependencies": [
+    "./src"
+  ],
   "graphs": {
     "gerrit_review": {
       "path": "./src/gerrit_reviewer/agent/graph.py:graph",
       "description": "Interactive code review for Gerrit changes"
     }
+  },
+  "http": {
+    "app": "./aegra_app.py:app"
   },
   "checkpointer": {
     "durability": "sync"

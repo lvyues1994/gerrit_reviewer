@@ -14,7 +14,7 @@ import contextlib
 import operator
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Annotated, Any, Literal, TypedDict
@@ -88,7 +88,6 @@ class Deps:
     # None when reviewing offline (snapshot replay without Gerrit access).
     gerrit: Callable[[], GerritClient] | None
     chat_model: Callable[[], BaseChatModel]
-    callbacks: list[Any] = field(default_factory=list)
 
 
 DepsProvider = Callable[[RunnableConfig], Deps]
@@ -165,18 +164,11 @@ def settings_with_overrides(settings: Settings, configurable: dict[str, Any]) ->
 
 
 def deps_from_settings(settings: Settings, *, offline: bool = False) -> Deps:
-    callbacks: list[Any] = []
-    if settings.tracing.langfuse:
-        from langfuse.langchain import (  # pyright: ignore[reportMissingImports]
-            CallbackHandler,
-        )
-
-        callbacks.append(CallbackHandler())
+    """Tracing is set up by whoever runs the graph (see gerrit_reviewer.tracing, or Aegra)."""
     return Deps(
         settings=settings,
         gerrit=None if offline else (lambda: make_gerrit_client(settings)),
         chat_model=lambda: make_chat_model(settings.llm),
-        callbacks=callbacks,
     )
 
 
@@ -325,9 +317,7 @@ def build_graph(
             tools = [Tool(read_file_tool_schema(), read_file)]
             if settings.mirror.enabled and not offline:
                 tools += _repository_tools(settings, snapshot, ctx.current_patch_set)
-            result = await run_review_loop(
-                model, ctx, tools, settings.budget, prompt, callbacks=deps.callbacks
-            )
+            result = await run_review_loop(model, ctx, tools, settings.budget, prompt)
         loop_record = {
             "turns": result.turns,
             "submit_attempts": result.submit_attempts,

@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 
 from gerrit_reviewer.config import Settings, load_settings
+
+if TYPE_CHECKING:
+    from gerrit_reviewer.tracing import ReviewRun
 
 app = typer.Typer(
     no_args_is_help=True, add_completion=False, help="Interactive AI reviewer for Gerrit."
@@ -132,25 +135,24 @@ def review(
 ) -> None:
     """Review a change. Without --publish this is a dry run that prints the planned requests."""
     from gerrit_reviewer.agent.graph import build_graph, deps_from_settings
+    from gerrit_reviewer.gerrit.snapshot import host_of
+    from gerrit_reviewer.tracing import review_run
 
     settings = _settings(config)
     force = _check_force(force)
     deps = deps_from_settings(settings)
     graph = build_graph(lambda _cfg: deps)
-    state = asyncio.run(
-        graph.ainvoke(
-            {
-                "request": {
-                    "change": change,
-                    "publish": publish,
-                    "force": force,
-                    "anchor_patch_set": anchor_ps,
-                    "trigger": "cli",
-                }
-            }
-        )
-    )
+    run = review_run(settings, host=host_of(settings.gerrit.url), change=change, trigger="cli")
+    request = {
+        "change": change,
+        "publish": publish,
+        "force": force,
+        "anchor_patch_set": anchor_ps,
+        "trigger": "cli",
+    }
+    state = asyncio.run(graph.ainvoke({"request": request}, run.config))
     _report(settings, state, show_input=show_input)
+    _trace_outcome(settings, run, state)
 
 
 @app.command()
@@ -166,6 +168,7 @@ def replay(
 ) -> None:
     """Review a stored snapshot offline (no Gerrit access, never publishes)."""
     from gerrit_reviewer.agent.graph import build_graph, deps_from_settings
+    from gerrit_reviewer.tracing import review_run
 
     settings = _settings(config)
     if model:
@@ -177,19 +180,22 @@ def replay(
     snapshot = _load_snapshot(record)
     deps = deps_from_settings(settings, offline=True)
     graph = build_graph(lambda _cfg: deps)
-    state = asyncio.run(
-        graph.ainvoke(
-            {
-                "request": {
-                    "change": snapshot.change.number,
-                    "snapshot_input": snapshot.model_dump(mode="json", by_alias=True),
-                    "force": _check_force(force),
-                    "trigger": "replay",
-                }
-            }
-        )
+    run = review_run(
+        settings,
+        host=snapshot.state.host,
+        change=snapshot.change.number,
+        project=snapshot.change.project,
+        trigger="replay",
     )
+    request = {
+        "change": snapshot.change.number,
+        "snapshot_input": snapshot.model_dump(mode="json", by_alias=True),
+        "force": _check_force(force),
+        "trigger": "replay",
+    }
+    state = asyncio.run(graph.ainvoke({"request": request}, run.config))
     _report(settings, state, show_input=show_input)
+    _trace_outcome(settings, run, state)
 
 
 @app.command("eval-case")
@@ -242,6 +248,8 @@ def evaluate(
     if not cases:
         raise typer.BadParameter(f"no {split} cases in {cases_dir}")
     report = asyncio.run(run_eval(cases, settings, split=split))
+    if report.experiment:
+        typer.echo(f"langfuse experiment: {report.experiment}")
     for result in report.cases:
         typer.echo(
             f"{result.name:30} {result.status or '-':10} found {result.found_findings}/"
@@ -303,6 +311,15 @@ def _load_snapshot(path: Path):
     if "snapshot" in data and "state" not in data:
         data = data["snapshot"]
     return ChangeSnapshot.model_validate(data)
+
+
+def _trace_outcome(settings: Settings, run: ReviewRun, state: dict[str, Any]) -> None:
+    from gerrit_reviewer.tracing import flush, record_outcome
+
+    if settings.tracing.langfuse:
+        record_outcome(settings, run.run_id, state)
+        flush(settings)
+        typer.echo(f"langfuse trace: {run.run_id}")
 
 
 def _report(settings: Settings, state: dict[str, Any], *, show_input: bool) -> None:

@@ -135,7 +135,8 @@ class MirrorSettings(BaseModel):
 
 
 class TracingSettings(BaseModel):
-    # Attach the Langfuse callback to in-process runs; credentials come from LANGFUSE_* variables.
+    # Trace reviews run in this process and score reviews run on Aegra (which traces them
+    # itself) in Langfuse; credentials come from the LANGFUSE_* variables.
     langfuse: bool = False
 
 
