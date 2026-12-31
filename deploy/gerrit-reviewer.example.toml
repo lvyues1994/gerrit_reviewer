@@ -1,0 +1,43 @@
+# Settings for gerrit-reviewer (Aegra graph, dispatcher and CLI).
+# Point GERRIT_REVIEWER_CONFIG at a copy of this file; keep secrets in environment variables:
+#   GERRIT_REVIEWER_GERRIT__HTTP_PASSWORD, GERRIT_REVIEWER_LLM__API_KEY,
+#   GERRIT_REVIEWER_DISPATCHER__HTTP_SECRET, GERRIT_REVIEWER_DISPATCHER__AEGRA_API_KEY
+
+[gerrit]
+url = "https://gerrit.example.com"
+username = "ai-reviewer"          # member of the "Service Users" group
+# Set to true only after an admin enables the server experiment
+# GerritBackendFeature__allow_fix_suggestions_in_comments; otherwise suggestions are posted as text.
+# capability_overrides = { fix_suggestions = true }
+ssh_host = "gerrit.example.com"   # for stream-events; needs the "Stream Events" capability
+ssh_port = 29418
+ssh_username = "ai-reviewer"
+ssh_key_path = "/etc/gerrit-reviewer/id_ed25519"
+ssh_known_hosts = "/etc/gerrit-reviewer/known_hosts"
+
+[llm]
+base_url = "https://llm-gateway.example.com/v1"   # OpenAI-compatible, with tool calling
+model = "your-model"
+
+[policy]
+label = "Code-Review"
+language = "中文"
+projects = ["platform/*"]
+trigger_phrase = "/ai-review"
+opt_out_hashtag = "no-ai-review"
+
+[budget]
+context_lines = 3
+max_rendered_chars = 200000
+
+[dispatcher]
+debounce_s = 180
+max_concurrency = 4
+poll_interval_s = 60
+use_stream_events = true
+http_enabled = true               # webhooks plugin and CI: POST /hooks/<secret>/...
+http_host = "0.0.0.0"
+http_port = 8095
+allowed_ips = ["10.0.0.5"]        # the Gerrit server and CI hosts
+aegra_url = "http://127.0.0.1:8000"
+assistant_id = "gerrit_review"
