@@ -94,6 +94,11 @@ class ChangeMessageInfo(GerritModel):
     revision_number: int | None = Field(default=None, alias="_revision_number")
 
 
+class AttentionSetInfo(GerritModel):
+    account: AccountInfo
+    reason: str | None = None
+
+
 class ChangeInfo(GerritModel):
     id: str
     project: str
@@ -108,6 +113,8 @@ class ChangeInfo(GerritModel):
     work_in_progress: bool = False
     is_private: bool = False
     hashtags: list[str] = Field(default_factory=list)
+    # Keyed by account id.
+    attention_set: dict[str, AttentionSetInfo] = Field(default_factory=dict)
     insertions: int | None = None
     deletions: int | None = None
     current_revision: str | None = None
@@ -229,6 +236,7 @@ class ReviewInput(GerritModel):
     omit_duplicate_comments: bool | None = None
     is_ai: bool | None = None
     add_to_attention_set: list[AttentionSetInput] | None = None
+    remove_from_attention_set: list[AttentionSetInput] | None = None
 
 
 def comments_by_path(raw: dict[str, list[CommentInfo]]) -> list[CommentInfo]:

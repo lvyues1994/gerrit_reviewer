@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from gerrit_reviewer.agent.context import build_context
@@ -10,6 +12,7 @@ from gerrit_reviewer.agent.tools import ReadFileTool, SnapshotFileSource
 from gerrit_reviewer.agent.validate import validate_submission
 from gerrit_reviewer.config import BudgetSettings, PolicySettings
 from gerrit_reviewer.gerrit.capabilities import Capabilities
+from gerrit_reviewer.gerrit.models import AttentionSetInfo
 from gerrit_reviewer.publish.mapper import build_review_plan, utf16_len
 from tests.factories import (
     BOT,
@@ -29,6 +32,7 @@ NEW_LINES[19] = 'const char *s = "中文😀";'
 NEW_LINES[20] = "int v21 = compute(21);"
 NEW = "\n".join(NEW_LINES)
 COMMIT_MSG = "Parent:     abc (base)\nAuthor:     O <o@x>\n\nAdd a feature\n\nBody text.\n"
+POLICY = PolicySettings()
 BUDGET = BudgetSettings(max_comments=5, max_read_lines=10, max_tool_calls=2)
 
 
@@ -303,3 +307,28 @@ def test_follow_up_requires_actions_and_maps_replies_to_drafts():
         ).vote
         == -1
     )
+
+
+def test_approval_takes_back_the_attention_request_of_an_earlier_review():
+    ctx = follow_up_ctx()
+    good = FollowUpSubmission(
+        summary="Thanks",
+        thread_actions=[
+            {"thread_id": "b1", "state": "resolved"},
+            {"thread_id": "b2", "state": "resolved"},
+        ],
+    )
+
+    def removed(reason):
+        entry = AttentionSetInfo.model_validate(
+            {"account": {"_account_id": OWNER}, "reason": reason}
+        )
+        change = ctx.snapshot.change.model_copy(update={"attention_set": {str(OWNER): entry}})
+        state = ctx.snapshot.state.model_copy(update={"change": change})
+        own = replace(ctx, snapshot=ctx.snapshot.model_copy(update={"state": state}))
+        plan = build_review_plan(good, own, policy=POLICY, caps=Capabilities(), run_id="r")
+        assert plan.vote == 1
+        return [a.user for a in plan.review.remove_from_attention_set or []]
+
+    assert removed(POLICY.attention_reason) == [str(OWNER)]
+    assert removed("Reviewer asked a question") == []

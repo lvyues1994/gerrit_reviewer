@@ -25,6 +25,8 @@ from gerrit_reviewer.render.anchors import FileAnchors
 FIX_DESCRIPTION = "Suggested change"
 PUBLISH_ALL_REVISIONS = "PUBLISH_ALL_REVISIONS"
 
+ATTENTION_CLEARED = "AI review has no unresolved comments"
+
 
 class DraftOp(BaseModel):
     """A reply draft created on the patch set of the comment it answers."""
@@ -171,10 +173,15 @@ def build_review_plan(
         )
 
     vote = derive_vote(submission, ctx, policy)
-    owner_id = ctx.snapshot.change.owner.account_id
-    attention = None
+    change = ctx.snapshot.change
+    owner_id = change.owner.account_id
+    attention = cleared = None
     if vote is not None and vote < 0 and owner_id is not None:
         attention = [AttentionSetInput(user=str(owner_id), reason=policy.attention_reason)]
+    # Take back an attention request of an earlier review once nothing is left to address.
+    entry = change.attention_set.get(str(owner_id))
+    if vote is not None and vote > 0 and entry and entry.reason == policy.attention_reason:
+        cleared = [AttentionSetInput(user=str(owner_id), reason=ATTENTION_CLEARED)]
     review = ReviewInput(
         message=submission.summary,
         tag=make_tag(policy.tag, MessageKind.REVIEW, run_id),
@@ -185,6 +192,7 @@ def build_review_plan(
         omit_duplicate_comments=True,
         is_ai=True if caps.is_ai else None,
         add_to_attention_set=attention,
+        remove_from_attention_set=cleared,
     )
     return GerritReviewPlan(
         change_number=ctx.change_number,
