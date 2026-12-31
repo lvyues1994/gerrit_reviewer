@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Secrets and local configuration
+.env
+*.local.toml
+
+# Snapshots fetched from a real Gerrit contain proprietary code
+.snapshots/
+.runs/
+
+# Downloaded test assets (gerrit.war) and private test sites
+.cache/
