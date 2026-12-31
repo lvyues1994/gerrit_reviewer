@@ -115,7 +115,6 @@ class ReadFileTool:
         self._ctx = ctx
         self._source = source
         self._budget = budget
-        self.calls = 0
 
     async def __call__(self, raw_args: dict[str, Any]) -> str:
         try:
@@ -125,12 +124,6 @@ class ReadFileTool:
                 f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in err.errors()
             )
             return f"Invalid read_file arguments: {problems}."
-        if self.calls >= self._budget.max_tool_calls:
-            return (
-                f"The read_file budget of {self._budget.max_tool_calls} calls is used up. "
-                "Finish the review with the information you have."
-            )
-        self.calls += 1
         where = (
             f"at patch set {self._ctx.current_patch_set}"
             if args.side == "new"

@@ -48,6 +48,9 @@ bot 账号应加入 Gerrit 的 `Service Users` 组。
 | `gerrit-reviewer review <change>` | 审查并打印计划发出的 Gerrit 请求（不发布） |
 | `gerrit-reviewer review <change> --publish` | 审查并发布 |
 | `gerrit-reviewer replay <快照或运行记录> --model <m>` | 离线换模型或提示词重跑同一输入 |
+| `gerrit-reviewer serve` | 启动 dispatcher（事件源、调度、在 Aegra 上运行审查） |
+| `gerrit-reviewer trigger <change>` | 让运行中的 dispatcher 考虑某个 change（供 CI 调用） |
+| `gerrit-reviewer eval <目录>` | 离线评估一组标注过的快照 |
 
 快照和运行记录（`.snapshots/`、`.runs/`）含被审代码，已被 git 忽略。
 
@@ -64,6 +67,21 @@ bot 账号应加入 Gerrit 的 `Service Users` 组。
 - Aegra 的 `AUTH_TYPE=noop` 没有鉴权，只应监听 127.0.0.1 或内网。
 - 评论里的一键应用建议（`fix_suggestions`）需要管理员在 `gerrit.config` 中开启实验特性 `GerritBackendFeature__allow_fix_suggestions_in_comments`（截至 3.15 默认关闭），之后在设置中写 `capability_overrides = { fix_suggestions = true }`。未开启时建议以代码块形式写进评论正文。
 - 换模型或提示词：在 Aegra 中为 `gerrit_review` 建 assistant 版本，`configurable` 可设 `model`、`prompt_version`、`language`。
+- 仓库搜索工具（`search_code`、`list_files`）需在设置中开启 `[mirror] enabled = true`：每个项目一个本地裸镜像，只浅拉被审 change 的 ref。
+- 审查指南：仓库目标分支上的 `REVIEW_GUIDELINES.md`（路径可在 `policy.guideline_files` 配置）会加入提示词。只读目标分支，避免 change 自己改写 bot 的指令。
+
+## 评估
+
+用标注过的快照离线比较模型和提示词版本。真实模型会消耗 token，代码也会发给该端点。
+
+```bash
+gerrit-reviewer fetch 12345                                  # 只读导出快照
+gerrit-reviewer eval-case .snapshots/12345.json --name null-check --split eval
+# 编辑 eval/null-check.json 的 "expect"：findings（path 与行范围）、thread_states、vote
+gerrit-reviewer eval eval/ --split eval --model model-a --prompt-version v1
+```
+
+只在 `eval` 集上调提示词；`test` 集留作不参与调优的度量。相似的变更放在同一个集合里。
 
 ## 开发
 

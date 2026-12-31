@@ -11,9 +11,10 @@ build/
 .env
 *.local.toml
 
-# Snapshots fetched from a real Gerrit contain proprietary code
+# Snapshots, run records and eval cases from a real Gerrit contain proprietary code
 .snapshots/
 .runs/
+eval/
 
 # Downloaded test assets (gerrit.war) and private test sites
 .cache/

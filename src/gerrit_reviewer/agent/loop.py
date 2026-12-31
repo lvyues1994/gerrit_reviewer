@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,7 +19,6 @@ from gerrit_reviewer.agent.schema import (
     submission_model,
     submit_tool_schema,
 )
-from gerrit_reviewer.agent.tools import READ_FILE_TOOL, ReadFileTool, read_file_tool_schema
 from gerrit_reviewer.agent.validate import (
     format_issues,
     format_validation_error,
@@ -28,6 +28,18 @@ from gerrit_reviewer.config import BudgetSettings
 
 NUDGE = "Deliver the review by calling submit_review."
 ACCEPTED = "Review accepted."
+
+
+@dataclass
+class Tool:
+    """A read-only tool: its OpenAI schema and the coroutine that answers a call."""
+
+    schema: dict[str, Any]
+    handler: Callable[[dict[str, Any]], Awaitable[str]]
+
+    @property
+    def name(self) -> str:
+        return str(self.schema["function"]["name"])
 
 
 @dataclass
@@ -44,14 +56,14 @@ class LoopResult:
 async def run_review_loop(
     model: BaseChatModel,
     ctx: ReviewContext,
-    read_file: ReadFileTool,
+    tools: list[Tool],
     budget: BudgetSettings,
     system_prompt: str,
     *,
     callbacks: list[Any] | None = None,
 ) -> LoopResult:
-    tools = [submit_tool_schema(ctx.follow_up), read_file_tool_schema()]
-    bound = model.bind_tools(tools)
+    by_name = {tool.name: tool for tool in tools}
+    bound = model.bind_tools([submit_tool_schema(ctx.follow_up), *(t.schema for t in tools)])
     model_cls = submission_model(ctx.follow_up)
     messages: list[BaseMessage] = [SystemMessage(system_prompt), HumanMessage(ctx.user_message)]
     result = LoopResult(submission=None)
@@ -76,14 +88,19 @@ async def run_review_loop(
                 result.events.append(
                     {"type": "submit", "accepted": accepted_now is not None, "result": outcome}
                 )
-            elif name == READ_FILE_TOOL:
-                result.tool_calls += 1
-                outcome = await read_file(args)
-                result.events.append(
-                    {"type": "read_file", "args": args, "result_chars": len(outcome)}
-                )
+            elif name in by_name:
+                if result.tool_calls >= budget.max_tool_calls:
+                    outcome = (
+                        f"The tool budget of {budget.max_tool_calls} calls is used up. "
+                        "Finish the review with the information you have."
+                    )
+                else:
+                    result.tool_calls += 1
+                    outcome = await by_name[name].handler(args if isinstance(args, dict) else {})
+                result.events.append({"type": name, "args": args, "result_chars": len(outcome)})
             else:
-                outcome = f"Unknown tool {name!r}; use read_file or submit_review."
+                names = ", ".join([*by_name, "submit_review"])
+                outcome = f"Unknown tool {name!r}; available tools: {names}."
                 result.events.append({"type": "unknown_tool", "name": name})
             messages.append(ToolMessage(outcome, tool_call_id=call_id, name=name))
         if accepted is not None:

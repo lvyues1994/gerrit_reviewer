@@ -47,3 +47,27 @@ def publish_allowed(settings: Settings) -> bool:
     host = urlparse(settings.gerrit.url).hostname or ""
     allowed = settings.gerrit.publish_hosts or [host]
     return host in allowed
+
+
+def make_git_mirror(settings: Settings):  # -> GitMirror
+    from urllib.parse import quote
+
+    from gerrit_reviewer.agent.repository import GitMirror
+
+    g, m = settings.gerrit, settings.mirror
+    password = g.http_password.get_secret_value() if g.http_password else None
+    authenticated = bool(g.username and password)
+    base = g.url.rstrip("/") + ("/a" if authenticated else "")
+
+    def url_for(project: str) -> str:
+        if m.url_template:
+            return m.url_template.replace("{project}", project)
+        return f"{base}/{quote(project, safe='/')}"
+
+    return GitMirror(
+        m.dir,
+        url_for,
+        username=g.username if authenticated else None,
+        password=password,
+        timeout_s=m.timeout_s,
+    )

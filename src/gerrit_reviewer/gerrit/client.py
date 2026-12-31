@@ -210,6 +210,22 @@ class GerritClient:
             return str(parse_gerrit_json(resp.text))
         return base64.b64decode(resp.text).decode("utf-8", errors="replace")
 
+    async def get_branch_file(self, project: str, branch: str, path: str) -> str | None:
+        """Content of a file at the tip of a branch; None if it does not exist."""
+        try:
+            resp: httpx.Response = await self.request(
+                "GET",
+                f"/projects/{quote(project, safe='')}/branches/{quote(branch, safe='')}"
+                f"/files/{_path(path)}/content",
+                headers={"Accept": "text/plain"},
+                raw=True,
+            )
+        except GerritError as err:
+            if err.status == 404:
+                return None
+            raise
+        return base64.b64decode(resp.text).decode("utf-8", errors="replace")
+
     async def list_comments(
         self, change: ChangeRef, enable_context: bool = False, context_padding: int | None = None
     ) -> dict[str, list[CommentInfo]]:

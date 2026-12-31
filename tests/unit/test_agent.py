@@ -123,7 +123,6 @@ def test_read_file_registers_commentable_lines_and_respects_limits():
         assert ctx.view.anchors.is_commentable("src/a.c", 5)
         old = await tool({"path": "src/a.c", "start_line": 20, "end_line": 20, "side": "old"})
         assert "20 |int v20 = 20;" in old and "cannot be commented on" in old
-        assert "budget of 2 calls is used up" in await tool({"path": "src/a.c"})
 
     import asyncio
 

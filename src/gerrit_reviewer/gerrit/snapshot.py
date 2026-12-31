@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from urllib.parse import urlparse
 
@@ -42,6 +43,8 @@ class ChangeSnapshot(BaseModel):
     anchor: PatchSetDiff | None = None
     # Comments of earlier patch sets ported to the current patch set.
     ported_comments: dict[str, list[CommentInfo]] = Field(default_factory=dict)
+    # Review guidelines from the target branch, if the repository has them.
+    guidelines: str | None = None
     fetched_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     @property
@@ -87,6 +90,7 @@ async def fetch_snapshot(
     capabilities: Capabilities,
     *,
     anchor_patch_set: int | None = None,
+    guideline_files: Sequence[str] = (),
 ) -> ChangeSnapshot:
     number = state.change.number
     current_ps = state.change.current_patch_set
@@ -99,10 +103,16 @@ async def fetch_snapshot(
         else:
             anchor = await fetch_patchset_diff(client, number, anchor_patch_set)
         ported = await client.list_ported_comments(number, current_ps)
+    guidelines = None
+    for path in guideline_files:
+        guidelines = await client.get_branch_file(state.change.project, state.change.branch, path)
+        if guidelines:
+            break
     return ChangeSnapshot(
         state=state,
         capabilities=capabilities,
         current=current,
         anchor=anchor,
         ported_comments=ported,
+        guidelines=guidelines,
     )

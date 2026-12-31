@@ -10,6 +10,7 @@ change on Aegra); every other key is reset by ``start`` so each run sees a fresh
 
 from __future__ import annotations
 
+import contextlib
 import operator
 import uuid
 from collections.abc import Callable
@@ -25,14 +26,20 @@ from langgraph.graph.state import CompiledStateGraph
 
 from gerrit_reviewer.agent.context import build_context
 from gerrit_reviewer.agent.llm import make_chat_model
-from gerrit_reviewer.agent.loop import run_review_loop
+from gerrit_reviewer.agent.loop import Tool, run_review_loop
 from gerrit_reviewer.agent.prompts import system_prompt
+from gerrit_reviewer.agent.repository import (
+    RepositoryTools,
+    list_files_schema,
+    search_code_schema,
+)
 from gerrit_reviewer.agent.tools import (
     ChainedFileSource,
     FileSource,
     GerritFileSource,
     ReadFileTool,
     SnapshotFileSource,
+    read_file_tool_schema,
 )
 from gerrit_reviewer.config import Settings, load_settings
 from gerrit_reviewer.gerrit.client import GerritClient
@@ -49,6 +56,7 @@ from gerrit_reviewer.publish.publisher import publish_plan
 from gerrit_reviewer.runtime import (
     detect_capabilities,
     make_gerrit_client,
+    make_git_mirror,
     publish_allowed,
     resolve_bot_account_id,
 )
@@ -216,7 +224,11 @@ def build_graph(
             if not decision.is_review:
                 return {"decision": decision.model_dump(), "status": "skipped"}
             snapshot = await fetch_snapshot(
-                client, change_state, caps, anchor_patch_set=decision.anchor_patch_set
+                client,
+                change_state,
+                caps,
+                anchor_patch_set=decision.anchor_patch_set,
+                guideline_files=settings.policy.guideline_files,
             )
         return {
             "decision": decision.model_dump(),
@@ -260,32 +272,26 @@ def build_graph(
             }
 
         prompt = system_prompt(
-            settings.prompt_version, follow_up=ctx.follow_up, language=settings.policy.language
+            settings.prompt_version,
+            follow_up=ctx.follow_up,
+            language=settings.policy.language,
+            guidelines=snapshot.guidelines,
+            max_guideline_chars=settings.policy.max_guideline_chars,
         )
-        offline: FileSource = SnapshotFileSource(ctx.current_files)
         model = deps.chat_model()
-        if deps.gerrit is None:
-            result = await run_review_loop(
-                model,
-                ctx,
-                ReadFileTool(ctx, offline, settings.budget),
-                settings.budget,
-                prompt,
-                callbacks=deps.callbacks,
-            )
-        else:
-            async with deps.gerrit() as client:
+        async with contextlib.AsyncExitStack() as stack:
+            source: FileSource = SnapshotFileSource(ctx.current_files)
+            if deps.gerrit is not None:
+                client = await stack.enter_async_context(deps.gerrit())
                 source = ChainedFileSource(
-                    offline, GerritFileSource(client, ctx.change_number, ctx.current_patch_set)
+                    source, GerritFileSource(client, ctx.change_number, ctx.current_patch_set)
                 )
-                result = await run_review_loop(
-                    model,
-                    ctx,
-                    ReadFileTool(ctx, source, settings.budget),
-                    settings.budget,
-                    prompt,
-                    callbacks=deps.callbacks,
-                )
+            tools = [Tool(read_file_tool_schema(), ReadFileTool(ctx, source, settings.budget))]
+            if settings.mirror.enabled and deps.gerrit is not None:
+                tools += _repository_tools(settings, snapshot, ctx.current_patch_set)
+            result = await run_review_loop(
+                model, ctx, tools, settings.budget, prompt, callbacks=deps.callbacks
+            )
         loop_record = {
             "turns": result.turns,
             "submit_attempts": result.submit_attempts,
@@ -367,6 +373,25 @@ def build_graph(
     builder.add_conditional_edges("review", after_review, ["publish", END])
     builder.add_edge("publish", END)
     return builder.compile(checkpointer=checkpointer)
+
+
+def _repository_tools(settings: Settings, snapshot: ChangeSnapshot, patch_set: int) -> list[Tool]:
+    change = snapshot.change
+    revision = change.revision_by_number(patch_set)
+    ref = (revision.ref if revision else None) or (
+        f"refs/changes/{change.number % 100:02d}/{change.number}/{patch_set}"
+    )
+    repo = RepositoryTools(
+        make_git_mirror(settings),
+        change.project,
+        ref,
+        patch_set,
+        max_results=settings.mirror.max_results,
+    )
+    return [
+        Tool(search_code_schema(), repo.search_code),
+        Tool(list_files_schema(), repo.list_files),
+    ]
 
 
 def _forced_decision(

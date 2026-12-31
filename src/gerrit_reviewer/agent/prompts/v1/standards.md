@@ -1,7 +1,7 @@
 # What to report
 Report problems that matter: bugs, crashes, undefined behavior, security issues, races, resource leaks, broken error handling, API misuse, missing or wrong tests, and commit messages that do not explain the change. Mention style only when it hurts readability.
 
-Check before you claim. When a finding depends on code outside the diff, such as a declaration, a caller or an include, read it with read_file first. Leave out what you cannot confirm.
+Check before you claim. When a finding depends on code outside the diff, such as a declaration, a caller or an include, look it up with the tools first. Leave out what you cannot confirm.
 
 # How to comment
 - Anchor each comment on the lines it is about, using new-file line numbers from the diff or from read_file.

@@ -12,11 +12,24 @@ def load_prompt(version: str, name: str) -> str:
     return path.read_text(encoding="utf-8").strip()
 
 
-def system_prompt(version: str, *, follow_up: bool, language: str) -> str:
+def system_prompt(
+    version: str,
+    *,
+    follow_up: bool,
+    language: str,
+    guidelines: str | None = None,
+    max_guideline_chars: int = 8000,
+) -> str:
     parts = [
         load_prompt(version, "follow_up" if follow_up else "first"),
         load_prompt(version, "standards"),
         load_prompt(version, "format_transitional" if follow_up else "format_numbered"),
-        f"Write the summary, comments and replies in {language}.",
     ]
+    if guidelines and guidelines.strip():
+        text = guidelines.strip()[:max_guideline_chars]
+        parts.append(
+            "# Project guidelines\nThe maintainers of this repository ask reviewers to apply "
+            f"these guidelines:\n<guidelines>\n{text}\n</guidelines>"
+        )
+    parts.append(f"Write the summary, comments and replies in {language}.")
     return "\n\n".join(parts) + "\n"

@@ -176,6 +176,67 @@ def replay(
     _report(settings, state, show_input=show_input)
 
 
+@app.command("eval-case")
+def eval_case(
+    snapshot: Annotated[Path, typer.Argument(help="Snapshot file written by `fetch`.")],
+    name: Annotated[str, typer.Option(help="Case name.")],
+    split: Annotated[str, typer.Option(help="eval (for tuning) or test (held out).")] = "eval",
+    out: Annotated[Path | None, typer.Option(help="Case file (default: eval/<name>.json).")] = None,
+) -> None:
+    """Create an evaluation case from a snapshot; fill in "expect" by hand afterwards."""
+    if split not in ("eval", "test"):
+        raise typer.BadParameter("--split must be eval or test")
+    snap = _load_snapshot(snapshot)
+    case = {
+        "name": name,
+        "split": split,
+        "expect": {"findings": [], "thread_states": {}, "vote": None},
+        "snapshot": snap.model_dump(mode="json", by_alias=True),
+    }
+    target = out or Path("eval") / f"{name}.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(case, ensure_ascii=False, indent=1), encoding="utf-8")
+    typer.echo(f"case written to {target}")
+
+
+@app.command("eval")
+def evaluate(
+    cases_dir: Annotated[Path, typer.Argument(help="Directory of case files.")],
+    config: ConfigOption = None,
+    split: Annotated[str, typer.Option(help="eval, test or all.")] = "eval",
+    model: Annotated[
+        str | None, typer.Option(help="Model name to use instead of llm.model.")
+    ] = None,
+    prompt_version: Annotated[str | None, typer.Option(help="Prompt version to use.")] = None,
+    out: Annotated[Path | None, typer.Option(help="Write the full report as JSON.")] = None,
+) -> None:
+    """Replay labeled cases offline with a real model and score the reviews (costs tokens)."""
+    from gerrit_reviewer.evaluation import load_cases, run_eval
+
+    if split not in ("eval", "test", "all"):
+        raise typer.BadParameter("--split must be eval, test or all")
+    settings = _settings(config)
+    if model:
+        settings = settings.model_copy(
+            update={"llm": settings.llm.model_copy(update={"model": model})}
+        )
+    if prompt_version:
+        settings = settings.model_copy(update={"prompt_version": prompt_version})
+    cases = load_cases(cases_dir, split)  # type: ignore[arg-type]
+    if not cases:
+        raise typer.BadParameter(f"no {split} cases in {cases_dir}")
+    report = asyncio.run(run_eval(cases, settings, split=split))
+    for result in report.cases:
+        typer.echo(
+            f"{result.name:30} {result.status or '-':10} found {result.found_findings}/"
+            f"{result.expected_findings}  unexpected {result.unexpected_comments}  "
+            f"attempts {result.submit_attempts}"
+        )
+    typer.echo(f"summary: {_dump(report.summary)}")
+    if out:
+        out.write_text(report.model_dump_json(indent=1), encoding="utf-8")
+
+
 @app.command()
 def serve(
     config: ConfigOption = None,

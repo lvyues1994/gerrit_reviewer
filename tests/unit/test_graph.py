@@ -97,3 +97,24 @@ async def test_per_run_state_is_reset_on_a_persistent_thread():
     assert second["status"] == "failed"
     assert second["submission"] is None and second["plan"] is None
     assert second["run_id"] != first["run_id"]
+
+
+async def test_tool_budget_is_shared_and_reported_to_the_model():
+    reads = [
+        tool_call("read_file", {"path": "src/a.c", "start_line": n, "end_line": n}, f"r{n}")
+        for n in (1, 2, 3)
+    ]
+    model = ScriptedChatModel(responses=[*reads, tool_call("submit_review", submit(20), "s")])
+    settings = Settings(budget=BudgetSettings(max_tool_calls=2))
+    state = await offline_graph(model, settings).ainvoke(replay_input())
+    assert state["status"] == "reviewed" and state["loop"]["tool_calls"] == 2
+    last_tool_reply = [m for m in model.received[-1] if m.type == "tool"][-1].content
+    assert last_tool_reply.startswith("The tool budget of 2 calls is used up.")
+
+
+async def test_repository_guidelines_reach_the_system_prompt():
+    snap = SNAP.model_copy(update={"guidelines": "Every new function needs a unit test."})
+    model = ScriptedChatModel(responses=[tool_call("submit_review", submit(20), "s")])
+    await offline_graph(model).ainvoke(replay_input(snap))
+    system = model.received[0][0].content
+    assert "<guidelines>\nEvery new function needs a unit test.\n</guidelines>" in system

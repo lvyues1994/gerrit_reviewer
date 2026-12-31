@@ -26,6 +26,10 @@ projects = ["platform/*"]
 trigger_phrase = "/ai-review"
 opt_out_hashtag = "no-ai-review"
 
+[mirror]
+enabled = true                    # search_code / list_files over a local shallow mirror
+dir = "/var/cache/gerrit-reviewer/mirrors"
+
 [budget]
 context_lines = 3
 max_rendered_chars = 200000

@@ -68,6 +68,9 @@ class PolicySettings(BaseModel):
     attention_reason: str = "AI review has unresolved comments"
     # Reply text used when the model resolves a thread without writing a reply.
     resolve_reply: str = "Done"
+    # Review guidelines read from the target branch (not the change) and added to the prompt.
+    guideline_files: list[str] = Field(default_factory=lambda: ["REVIEW_GUIDELINES.md"])
+    max_guideline_chars: int = 8000
 
 
 class BudgetSettings(BaseModel):
@@ -102,6 +105,17 @@ class DispatcherSettings(BaseModel):
     in_process: bool = False
 
 
+class MirrorSettings(BaseModel):
+    """Local git mirrors that back the search_code and list_files tools."""
+
+    enabled: bool = False
+    dir: Path = Path(".cache/mirrors")
+    # Git URL of a project; "{project}" is replaced. Default: <gerrit.url>/a/<project>.
+    url_template: str | None = None
+    timeout_s: float = 300.0
+    max_results: int = 50
+
+
 class TracingSettings(BaseModel):
     # Attach the Langfuse callback to in-process runs; credentials come from LANGFUSE_* variables.
     langfuse: bool = False
@@ -120,6 +134,7 @@ class Settings(BaseSettings):
     budget: BudgetSettings = Field(default_factory=BudgetSettings)
     dispatcher: DispatcherSettings = Field(default_factory=DispatcherSettings)
     tracing: TracingSettings = Field(default_factory=TracingSettings)
+    mirror: MirrorSettings = Field(default_factory=MirrorSettings)
     snapshot_dir: Path = Path(".snapshots")
     runs_dir: Path = Path(".runs")
     prompt_version: str = "v1"
