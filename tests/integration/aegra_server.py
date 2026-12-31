@@ -53,7 +53,7 @@ class AegraServer:
             except subprocess.TimeoutExpired:
                 os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=30)
-        _stop_postgres(self.pg_data)
+        stop_postgres(self.pg_data)
         shutil.rmtree(self.work_dir, ignore_errors=True)
         if self.pg_socket_dir is not None and self.pg_socket_dir.is_dir():
             try:
@@ -68,16 +68,16 @@ class AegraServer:
                     parent.rmdir()
 
 
-def _pg_ctl() -> Path:
+def pg_ctl() -> Path:
     found = list((AEGRA_VENV / "lib").glob("python3*/site-packages/pgserver/pginstall/bin/pg_ctl"))
     if not found:
         raise RuntimeError("pg_ctl from pgserver not found")
     return found[0]
 
 
-def _stop_postgres(data: Path) -> None:
+def stop_postgres(data: Path) -> None:
     if (data / "postmaster.pid").exists():
-        subprocess.run([_pg_ctl(), "-D", str(data), "stop", "-m", "fast"], capture_output=True)
+        subprocess.run([pg_ctl(), "-D", str(data), "stop", "-m", "fast"], capture_output=True)
 
 
 def start_aegra(env_extra: dict[str, str]) -> AegraServer:

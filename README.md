@@ -107,6 +107,12 @@ gerrit-reviewer eval eval/ --split eval --model model-a --prompt-version v1
 .venv/bin/python -m pytest -m integration tests/integration
 ```
 
+本地验收环境：私有 Gerrit（开发登录模式）、示例项目、Aegra 和 dispatcher（四种事件源全开），默认用规则化的演示模型，也可以换成真实模型。启动后的使用说明在 `.cache/acceptance/ACCEPTANCE.md`：
+
+```bash
+.venv/bin/python -m tests.acceptance start    # 另有 status、stop（保留数据）、down（全部删除）
+```
+
 Aegra 端到端测试另需一个装有 `aegra-cli`、`pgserver` 和本项目的 venv（默认 `.cache/aegra-venv`，可用 `AEGRA_VENV` 指定）；缺少时自动跳过：
 
 ```bash
