@@ -111,3 +111,57 @@ async def test_stale_patch_set_is_not_published():
         result = await publish_plan(client, plan())
     assert result.status == "stale" and "patch set 3" in result.detail
     assert not review.called
+
+
+@respx.mock
+async def test_fix_suggestions_rejected_by_the_server_are_posted_as_text():
+    respx.get(f"{BASE}/changes/42").mock(
+        side_effect=[
+            httpx.Response(200, text=change_json(2, [])),
+            httpx.Response(
+                200,
+                text=change_json(2, [{"id": "m9", "date": "2026-12-01 10:00:00.0", "tag": TAG}]),
+            ),
+        ]
+    )
+    respx.get(f"{BASE}/changes/42/drafts").mock(return_value=httpx.Response(200, text=")]}'\n{}"))
+    respx.get(f"{BASE}/changes/42/comments").mock(return_value=httpx.Response(200, text=")]}'\n{}"))
+    review = respx.post(f"{BASE}/changes/42/revisions/2/review").mock(
+        side_effect=[
+            httpx.Response(500, text="Internal server error"),
+            httpx.Response(200, text=")]}'\n{}"),
+        ]
+    )
+    fix = {
+        "description": "Suggested change",
+        "replacements": [
+            {
+                "path": "a.c",
+                "range": {"start_line": 3, "start_character": 0, "end_line": 3, "end_character": 4},
+                "replacement": "x",
+            }
+        ],
+    }
+    with_fix = ReviewInput(
+        message="m",
+        tag=TAG,
+        comments={"a.c": [CommentInput(line=3, message="Use x", fix_suggestions=[fix])]},
+    )
+    text = {
+        "a.c": [
+            CommentInput(line=3, message="Use x\n\nSuggested replacement for line 3:\n```\nx\n```")
+        ]
+    }
+    plan_with_fix = GerritReviewPlan(
+        change_number=42,
+        patch_set=2,
+        run_id="r1",
+        kind="review",
+        review=with_fix,
+        text_comments=text,
+    )
+    async with GerritClient("https://gerrit.example.com", "bot", "pw") as client:
+        result = await publish_plan(client, plan_with_fix)
+    assert result.status == "published" and "posted as text" in result.detail
+    retried = json.loads(review.calls.last.request.content)
+    assert retried["comments"]["a.c"][0] == {"line": 3, "message": text["a.c"][0].message}

@@ -10,12 +10,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Literal
 
 from gerrit_reviewer.diffmodel.interdiff import FileTransition, HunkKind
 from gerrit_reviewer.diffmodel.threads import Thread
 from gerrit_reviewer.gerrit.models import CommentInfo, comments_by_path
+from gerrit_reviewer.ledger import Watermark
 
 Where = Literal["hunk", "file", "change", "past"]
 
@@ -55,7 +55,7 @@ def place_threads(
     anchor_patch_set: int,
     current_patch_set: int,
     ported: dict[str, list[CommentInfo]],
-    since: datetime | None,
+    since: Watermark | None,
 ) -> Placement:
     by_path = {t.path: t for t in transitions}
     ported_by_id = {c.id: c for c in comments_by_path(ported)}

@@ -41,6 +41,8 @@ class GerritReviewPlan(BaseModel):
     vote: int | None = None
     review: ReviewInput
     drafts: list[DraftOp] = Field(default_factory=list)
+    # Same comments with suggestions as text, for servers that reject fix_suggestions.
+    text_comments: dict[str, list[CommentInput]] | None = None
 
 
 def utf16_len(text: str) -> int:
@@ -102,7 +104,7 @@ def _fallback_suggestion(start: int, end: int, suggestion: str) -> str:
     return f"\n\nSuggested replacement for {span}:\n```\n{body}\n```"
 
 
-def comment_input(comment: NewComment, ctx: ReviewContext, caps: Capabilities) -> CommentInput:
+def comment_input(comment: NewComment, ctx: ReviewContext, use_fix: bool) -> CommentInput:
     if comment.path == PATCHSET_LEVEL:
         return CommentInput(message=comment.message, unresolved=comment.requires_action)
     assert comment.line is not None
@@ -118,7 +120,7 @@ def comment_input(comment: NewComment, ctx: ReviewContext, caps: Capabilities) -
             end_character=utf16_len(file.lines[end]),
         )
     if comment.suggestion is not None:
-        if caps.fix_suggestions:
+        if use_fix:
             result.fix_suggestions = [
                 FixSuggestionInfo(
                     description=FIX_DESCRIPTION,
@@ -142,8 +144,11 @@ def build_review_plan(
     run_id: str,
 ) -> GerritReviewPlan:
     comments: dict[str, list[CommentInput]] = defaultdict(list)
+    text_comments: dict[str, list[CommentInput]] = defaultdict(list)
     for comment in submission.comments:
-        comments[comment.path].append(comment_input(comment, ctx, caps))
+        comments[comment.path].append(comment_input(comment, ctx, caps.fix_suggestions))
+        text_comments[comment.path].append(comment_input(comment, ctx, False))
+    uses_fixes = any(c.fix_suggestions for items in comments.values() for c in items)
 
     drafts: list[DraftOp] = []
     for action in thread_actions(submission):
@@ -189,6 +194,7 @@ def build_review_plan(
         vote=vote,
         review=review,
         drafts=drafts,
+        text_comments=dict(text_comments) if uses_fixes else None,
     )
 
 

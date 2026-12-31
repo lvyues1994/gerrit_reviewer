@@ -16,7 +16,14 @@ from gerrit_reviewer.config import BudgetSettings, PolicySettings
 from gerrit_reviewer.diffmodel.threads import AuthorKind, Thread, author_kind, build_threads
 from gerrit_reviewer.gerrit.models import parse_timestamp
 from gerrit_reviewer.gerrit.snapshot import ChangeState
-from gerrit_reviewer.ledger import MessageKind, bot_messages, last_review
+from gerrit_reviewer.ledger import (
+    MessageKind,
+    Watermark,
+    bot_messages,
+    last_review,
+    message_positions,
+    watermark,
+)
 
 ReviewKind = Literal["first_review", "follow_up"]
 
@@ -74,10 +81,10 @@ def decide(
     reviewed = last_review(messages)
 
     # Activity after the latest bot message (review or notice) is what can warrant a new run.
-    since = parse_timestamp(latest.date) if latest else None
-    threads = build_threads(state.comments, bot)
-    explicit = _trigger_requested(state, threads, policy.trigger_phrase, since)
-    replied_since_latest = any(t.own and t.human_comments_after(since) for t in threads)
+    since_latest = watermark(change, latest)
+    threads = build_threads(state.comments, bot, message_positions(change))
+    explicit = _trigger_requested(state, threads, policy.trigger_phrase, since_latest)
+    replied_since_latest = any(t.own and t.human_comments_after(since_latest) for t in threads)
     if (
         latest is not None
         and latest.kind == MessageKind.NOTICE
@@ -94,8 +101,8 @@ def decide(
         rev.number > anchor and (rev.kind or "REWORK") not in NO_CODE_CHANGE_KINDS
         for rev in change.revisions.values()
     )
-    review_since = parse_timestamp(reviewed.date)
-    replies = any(thread.own and thread.human_comments_after(review_since) for thread in threads)
+    since_review = Watermark.at(change, reviewed)
+    replies = any(thread.own and thread.human_comments_after(since_review) for thread in threads)
     if code_changed or replies or explicit:
         reasons = [
             text
@@ -118,7 +125,7 @@ def decide(
 
 
 def _trigger_requested(
-    state: ChangeState, threads: list[Thread], phrase: str, since: datetime | None
+    state: ChangeState, threads: list[Thread], phrase: str, since: Watermark | None
 ) -> bool:
     if not phrase:
         return False
@@ -128,7 +135,7 @@ def _trigger_requested(
             continue
         if author_kind(message.author, bot) != AuthorKind.HUMAN:
             continue
-        if since is not None and parse_timestamp(message.date) <= since:
+        if since is not None and not since.message_after(message):
             continue
         if phrase in message.message:
             return True

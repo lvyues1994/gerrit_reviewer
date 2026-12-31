@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from gerrit_reviewer.gerrit.client import GerritClient
+from gerrit_reviewer.gerrit.client import GerritClient, GerritError
 from gerrit_reviewer.gerrit.models import ChangeInfo, comments_by_path
 from gerrit_reviewer.publish.mapper import GerritReviewPlan
 
@@ -55,7 +55,17 @@ async def publish_plan(client: GerritClient, plan: GerritReviewPlan) -> PublishR
         await client.delete_draft(change_ref, draft.patch_set or current, draft.id)
     for op in plan.drafts:
         await client.create_draft(change_ref, op.patch_set, op.comment)
-    await client.set_review(change_ref, plan.patch_set, plan.review)
+    detail = ""
+    try:
+        await client.set_review(change_ref, plan.patch_set, plan.review)
+    except GerritError as err:
+        # Servers without the fix-suggestion experiment answer 500; the review is atomic, so
+        # nothing was stored and it can be posted again with the suggestions as text.
+        if err.status < 500 or plan.text_comments is None:
+            raise
+        review = plan.review.model_copy(update={"comments": plan.text_comments})
+        await client.set_review(change_ref, plan.patch_set, review)
+        detail = "the server rejected fix suggestions; they were posted as text"
 
     after = await client.get_change(change_ref, ["MESSAGES"])
     message_id = _message_with_tag(after, tag)
@@ -64,6 +74,7 @@ async def publish_plan(client: GerritClient, plan: GerritReviewPlan) -> PublishR
         patch_set=plan.patch_set,
         message_id=message_id,
         comment_ids=await _comment_ids(client, change_ref, message_id) if message_id else [],
+        detail=detail,
     )
 
 

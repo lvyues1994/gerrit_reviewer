@@ -6,10 +6,17 @@ after ``~`` when grouping tags, so all bot messages still count as one tag in th
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
-from gerrit_reviewer.gerrit.models import ChangeInfo, parse_timestamp
+from gerrit_reviewer.gerrit.models import (
+    ChangeInfo,
+    ChangeMessageInfo,
+    CommentInfo,
+    parse_timestamp,
+)
 
 
 class MessageKind(StrEnum):
@@ -62,3 +69,41 @@ def bot_messages(change: ChangeInfo, bot_account_id: int | None, prefix: str) ->
 def last_review(messages: list[BotMessage]) -> BotMessage | None:
     reviews = [m for m in messages if m.kind == MessageKind.REVIEW]
     return reviews[-1] if reviews else None
+
+
+def message_positions(change: ChangeInfo) -> dict[str, int]:
+    """Gerrit lists change messages in the order they were written (NoteDb order)."""
+    return {message.id: index for index, message in enumerate(change.messages)}
+
+
+@dataclass(frozen=True)
+class Watermark:
+    """A point in a change's history, normally the bot's last review message.
+
+    Ordering uses message positions, which are exact; each published comment names its change
+    message. Timestamps (whole seconds, often tied) are only the fallback.
+    """
+
+    position: int | None
+    timestamp: datetime
+    positions: Mapping[str, int]
+
+    @classmethod
+    def at(cls, change: ChangeInfo, message: BotMessage) -> Watermark:
+        positions = message_positions(change)
+        return cls(positions.get(message.message_id), parse_timestamp(message.date), positions)
+
+    def after(self, message_id: str | None, timestamp: str) -> bool:
+        if self.position is not None and message_id is not None and message_id in self.positions:
+            return self.positions[message_id] > self.position
+        return parse_timestamp(timestamp) > self.timestamp
+
+    def comment_after(self, comment: CommentInfo) -> bool:
+        return self.after(comment.change_message_id, comment.updated)
+
+    def message_after(self, message: ChangeMessageInfo) -> bool:
+        return self.after(message.id, message.date)
+
+
+def watermark(change: ChangeInfo, message: BotMessage | None) -> Watermark | None:
+    return Watermark.at(change, message) if message is not None else None

@@ -17,18 +17,23 @@ def test_parse_version(version, expected):
     assert parse_version(version) == expected
 
 
+EXPERIMENT = {"GerritBackendFeature__allow_fix_suggestions_in_comments"}
+
+
 @pytest.mark.parametrize(
-    ("version", "fix", "ai"),
+    ("version", "experiments", "fix", "ai"),
     [
-        ("3.9.5", False, False),
-        ("3.10.0", True, False),
-        ("3.14.1", True, False),
-        ("3.15.0", True, True),
-        (None, False, False),
+        ("3.9.5", EXPERIMENT, False, False),
+        ("3.10.0", EXPERIMENT, True, False),
+        ("3.14.1", set(), False, False),
+        # Experiments unknown (the bot cannot read them): fix suggestions stay off.
+        ("3.15.0", None, False, True),
+        ("3.15.0", EXPERIMENT, True, True),
+        (None, EXPERIMENT, False, False),
     ],
 )
-def test_capabilities_by_version(version, fix, ai):
-    caps = capabilities_for(version)
+def test_capabilities_by_version_and_experiments(version, experiments, fix, ai):
+    caps = capabilities_for(version, enabled_experiments=experiments)
     assert (caps.fix_suggestions, caps.is_ai) == (fix, ai)
 
 

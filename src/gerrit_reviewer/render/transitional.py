@@ -8,13 +8,13 @@ no longer be located become ``Past discussion on "<path>"`` blocks.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
 
 from gerrit_reviewer.diffmodel.hunks import FileDiff
 from gerrit_reviewer.diffmodel.interdiff import FileTransition, HunkKind
 from gerrit_reviewer.diffmodel.placement import PlacedThread, Placement
 from gerrit_reviewer.diffmodel.threads import AuthorKind
 from gerrit_reviewer.gerrit.models import ChangeMessageInfo
+from gerrit_reviewer.ledger import Watermark
 from gerrit_reviewer.render.anchors import AnchorIndex, ThreadIndex, ThreadRef
 from gerrit_reviewer.render.format import content_note, file_heading, quote_path, render_hunk
 from gerrit_reviewer.render.numbered import RenderedView, register_file_anchors
@@ -83,7 +83,7 @@ def render_transitional(
     *,
     current_files: Sequence[FileDiff],
     change_messages: Sequence[ChangeMessageInfo],
-    since: datetime | None,
+    since: Watermark | None,
 ) -> tuple[RenderedView, ThreadIndex]:
     anchors = AnchorIndex()
     for fd in current_files:
@@ -137,7 +137,7 @@ def render_transitional(
     return view, build_thread_index(placement, since)
 
 
-def build_thread_index(placement: Placement, since: datetime | None) -> ThreadIndex:
+def build_thread_index(placement: Placement, since: Watermark | None) -> ThreadIndex:
     index = ThreadIndex()
     for pt in placement.all():
         thread = pt.thread

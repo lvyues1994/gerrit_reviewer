@@ -141,6 +141,13 @@ class GerritClient:
     async def get_server_version(self) -> str:
         return str(await self.request("GET", "/config/server/version"))
 
+    async def list_enabled_experiments(self) -> set[str]:
+        """Needs the Administrate Server capability."""
+        data = await self.request(
+            "GET", "/config/server/experiments/", params={"enabled-only": "true"}
+        )
+        return set(data or {})
+
     async def get_self_account(self) -> AccountInfo:
         return AccountInfo.model_validate(await self.request("GET", "/accounts/self"))
 

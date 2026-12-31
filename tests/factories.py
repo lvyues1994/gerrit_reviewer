@@ -163,9 +163,10 @@ def tool_call(name: str, args: dict[str, Any], call_id: str) -> AIMessage:
 
 
 class ScriptedChatModel(BaseChatModel):
-    """Returns queued AI messages and records what it was sent."""
+    """Returns queued AI messages (or the result of queued callables given the conversation)
+    and records what it was sent."""
 
-    responses: list[AIMessage]
+    responses: list[Any]
     received: list[list[BaseMessage]] = Field(default_factory=list)
     bound_tools: list[Any] = Field(default_factory=list)
 
@@ -183,4 +184,7 @@ class ScriptedChatModel(BaseChatModel):
         self.received.append(list(messages))
         if not self.responses:
             raise AssertionError("scripted model ran out of responses")
-        return ChatResult(generations=[ChatGeneration(message=self.responses.pop(0))])
+        response = self.responses.pop(0)
+        if callable(response):
+            response = response(messages)
+        return ChatResult(generations=[ChatGeneration(message=response)])

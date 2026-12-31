@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 
 from gerrit_reviewer.config import Settings
 from gerrit_reviewer.gerrit.capabilities import Capabilities, capabilities_for
-from gerrit_reviewer.gerrit.client import GerritClient
+from gerrit_reviewer.gerrit.client import GerritClient, GerritError
 
 
 def make_gerrit_client(settings: Settings) -> GerritClient:
@@ -33,9 +33,13 @@ async def resolve_bot_account_id(client: GerritClient, settings: Settings) -> in
 async def detect_capabilities(client: GerritClient, settings: Settings) -> Capabilities:
     try:
         version: str | None = await client.get_server_version()
-    except Exception:
+    except GerritError:
         version = None
-    return capabilities_for(version, settings.gerrit.capability_overrides)
+    try:
+        experiments: set[str] | None = await client.list_enabled_experiments()
+    except GerritError:
+        experiments = None  # usual for a bot without the Administrate Server capability
+    return capabilities_for(version, settings.gerrit.capability_overrides, experiments)
 
 
 def publish_allowed(settings: Settings) -> bool:
