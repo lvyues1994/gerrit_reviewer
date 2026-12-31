@@ -83,6 +83,8 @@ class BudgetSettings(BaseModel):
 
 class DispatcherSettings(BaseModel):
     debounce_s: float = 180.0
+    # A steady stream of events postpones a review at most this long.
+    max_debounce_s: float = 900.0
     max_concurrency: int = 4
     poll_interval_s: float = 60.0
     # How far back the first poll looks.

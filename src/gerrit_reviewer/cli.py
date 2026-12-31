@@ -176,6 +176,49 @@ def replay(
     _report(settings, state, show_input=show_input)
 
 
+@app.command()
+def serve(
+    config: ConfigOption = None,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Debug logging.")] = False,
+) -> None:
+    """Run the dispatcher: event sources, scheduling and review runs."""
+    import logging
+
+    from gerrit_reviewer.dispatcher.service import run_service
+
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    asyncio.run(run_service(_settings(config)))
+
+
+@app.command()
+def trigger(
+    change: Annotated[int, typer.Argument(help="Change number.")],
+    config: ConfigOption = None,
+    url: Annotated[
+        str | None, typer.Option(help="Dispatcher base URL (default: from dispatcher settings).")
+    ] = None,
+) -> None:
+    """Ask a running dispatcher to consider a change (for CI jobs)."""
+    import httpx
+
+    settings = _settings(config)
+    d = settings.dispatcher
+    if d.http_secret is None:
+        raise typer.BadParameter("dispatcher.http_secret is not set")
+    host = "127.0.0.1" if d.http_host in ("0.0.0.0", "::") else d.http_host
+    base = (url or f"http://{host}:{d.http_port}").rstrip("/")
+    resp = httpx.post(
+        f"{base}/hooks/{d.http_secret.get_secret_value()}/trigger",
+        json={"change": change},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    typer.echo(resp.text)
+
+
 def _load_snapshot(path: Path):
     from gerrit_reviewer.gerrit.snapshot import ChangeSnapshot
 

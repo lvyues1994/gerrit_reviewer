@@ -113,6 +113,8 @@ class ChangeInfo(GerritModel):
     current_revision: str | None = None
     revisions: dict[str, RevisionInfo] = Field(default_factory=dict)
     messages: list[ChangeMessageInfo] = Field(default_factory=list)
+    # Set on the last change of a query page when more results exist.
+    more_changes: bool = Field(default=False, alias="_more_changes")
 
     @property
     def current_patch_set(self) -> int:
