@@ -15,11 +15,6 @@ from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
-    ExportTraceServiceRequest,
-    ExportTraceServiceResponse,
-)
-
 PUBLIC_KEY = "pk-lf-test"
 SECRET_KEY = "sk-lf-test"
 
@@ -55,6 +50,12 @@ class FakeLangfuse:
         return dict(grouped)
 
     def start(self) -> str:
+        # Imported here: the module's constants must load without the tracing extra.
+        from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+            ExportTraceServiceRequest,
+            ExportTraceServiceResponse,
+        )
+
         fake = self
         expected = "Basic " + base64.b64encode(f"{PUBLIC_KEY}:{SECRET_KEY}".encode()).decode()
 

@@ -8,6 +8,7 @@ from tests.fake_langfuse import PUBLIC_KEY, SECRET_KEY, FakeLangfuse
 @pytest.fixture(scope="session")
 def langfuse_server():
     """A fake Langfuse for the whole session: the SDK keeps one client per public key."""
+    pytest.importorskip("langfuse", reason="needs the tracing extra: pip install -e '.[tracing]'")
     fake = FakeLangfuse()
     env = {
         "LANGFUSE_PUBLIC_KEY": PUBLIC_KEY,
